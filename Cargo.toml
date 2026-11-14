@@ -23,6 +23,8 @@ pollster = "1.0"
 env_logger = "0.11"
 log = "0.4"
 rfd = "0.17.2"
+# Document › Inca: the two-way Inca bridge, in every build.
+inca-klay-bridge = { path = "crates/klay-bridge" }
 # Send to Strata (3D Print): only with `--features strata`.
 strata-bridge = { path = "crates/strata-bridge", optional = true }
 

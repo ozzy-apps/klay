@@ -1300,6 +1300,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "inca-klay-bridge"
+version = "1.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "zip",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1482,6 +1493,7 @@ dependencies = [
  "glam",
  "gltf",
  "image",
+ "inca-klay-bridge",
  "log",
  "percent-encoding",
  "pollster 1.0.1",

@@ -940,6 +940,9 @@ pub struct Actions {
     pub send_slicer: bool,
     pub send_strata:bool,
     pub update_strata:bool,
+    /// Document › Inca: Send to Inca (new objects), Update in Inca (the linked ones).
+    pub send_inca: bool,
+    pub update_inca: bool,
     pub print_check: bool,
     /// Mesh › Morph Target: StoreMT, DelMT, Switch.
     pub morph: Option<crate::MorphOp>,
@@ -1199,6 +1202,13 @@ pub struct Workspace {
     pub strata_visible:bool,
     pub strata_can_update:bool,
     pub strata_pending:bool,
+    /// Document › Inca: every visible subtool (else the active one), the shown level (else
+    /// the base), whether they are all linked, a send under way, and the section's note.
+    pub inca_visible: bool,
+    pub inca_shown: bool,
+    pub inca_can_update: bool,
+    pub inca_pending: bool,
+    pub inca_note: String,
     /// SubTool › Extract thickness, % of the subtool's size.
     pub extract_thick: f32,
     /// SubTool › Project settings.
@@ -1527,6 +1537,11 @@ impl Workspace {
             import_fit: true,
             slicers: None,
             strata_visible:false,strata_can_update:false,strata_pending:false,
+            inca_visible: false,
+            inca_shown: false,
+            inca_can_update: false,
+            inca_pending: false,
+            inca_note: String::new(),
             extract_thick: 2.0,
             project: crate::project_all::Settings::default(),
             retopo_target: None,
@@ -3709,6 +3724,33 @@ impl Workspace {
                         note(ui, "OBJ · STL · GLB · glTF · FBX · GoZ");
                     },
                 );
+                // Inca (GoZ style): send subtools to the Inca 3D studio and back.
+                self.sec(ui, h, id, "inca", "Inca", None, true, true, &mut |ws, ui| {
+                    ui.add_enabled_ui(!ws.inca_pending, |ui| {
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 3.0) * 0.5;
+                            a.send_inca |= ui
+                                .add_sized([w, CONTROL_H], egui::Button::new("Send to Inca").truncate())
+                                .on_hover_text("Send to Inca as new objects, placed where they are here; they stay linked for Update in Inca")
+                                .clicked();
+                            a.update_inca |= ui
+                                .add_enabled(ws.inca_can_update, egui::Button::new("Update in Inca").truncate().min_size(vec2(w, CONTROL_H)))
+                                .on_hover_text("Replace the linked Inca objects' meshes: the same polygons move their vertices and keep their UVs, materials and modifiers")
+                                .on_disabled_hover_text("Get these subtools from Inca, or Send them to Inca, first")
+                                .clicked();
+                        });
+                    });
+                    if let Some(i) = seg(ui, &["Base level", "Shown level"], ws.inca_shown as usize, false) {
+                        ws.inca_shown = i == 1;
+                    }
+                    ui.checkbox(&mut ws.inca_visible, "Visible subtools")
+                        .on_hover_text("Off: the active subtool. On: every visible subtool. Base level: the lowest level, polygons as Inca made them. Shown level: the level shown, as quads.");
+                    if ws.inca_pending {
+                        note(ui, "Sending to Inca");
+                    } else {
+                        note(ui, &ws.inca_note);
+                    }
+                });
             }
             PaletteId::Edit => {
                 self.sec(ui, h, id, "undo", "Undo", None, true, true, &mut |_, ui| {
@@ -7764,6 +7806,16 @@ mod tests {
         let a = press(&mut workspace, true, "Export glTF");
         assert!(a.export_subtool_gltf && !a.export_gltf);
         assert!(press(&mut workspace, true, "Export OBJ").export_subtool);
+        // Document › Inca: Send to Inca, Update in Inca only once linked, the level choice.
+        assert!(press(&mut workspace, false, "Send to Inca").send_inca);
+        assert!(!press(&mut workspace, false, "Update in Inca").update_inca, "nothing linked yet");
+        workspace.inca_can_update = true;
+        assert!(press(&mut workspace, false, "Update in Inca").update_inca);
+        assert!(!workspace.inca_shown);
+        press(&mut workspace, false, "Shown level");
+        assert!(workspace.inca_shown);
+        press(&mut workspace, false, "Visible subtools");
+        assert!(workspace.inca_visible);
     }
 
     #[test]

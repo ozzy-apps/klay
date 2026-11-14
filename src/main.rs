@@ -23,6 +23,7 @@ mod file_dialog;
 #[cfg(feature = "strata")]
 mod strata_bridge;
 mod gizmo;
+mod inca_bridge;
 mod insert_mesh;
 mod jobs;
 mod sculptris;
@@ -692,6 +693,8 @@ enum TransposeDrag {
 struct App {
     #[cfg(feature = "strata")]
     strata:strata_bridge::State,
+    /// Document › Inca: the Inca bridge (links, server, sends).
+    inca: inca_bridge::State,
     window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
     egui_ctx: egui::Context,
@@ -993,6 +996,7 @@ impl App {
         Self {
             #[cfg(feature = "strata")]
             strata:Default::default(),
+            inca: Default::default(),
             window: None,
             gfx: None,
             egui_ctx: egui::Context::default(),
@@ -4989,6 +4993,7 @@ impl App {
         }
         #[cfg(feature = "strata")]
         {self.strata=Default::default();}
+        self.inca.forget_links();
         self.subtools = staged;
         self.retopo_reference = None;
         self.retopo_cage = None;
@@ -5016,6 +5021,7 @@ impl App {
         }
         #[cfg(feature = "strata")]
         {self.strata=Default::default();}
+        self.inca.forget_links();
         let budget = self.doc.budget;
         let (p, i, g) = self.primitive.build(1.0);
         self.doc = Multires::new(SculptMesh::from_raw_paired(p, i, g), budget);
@@ -10368,6 +10374,7 @@ impl App {
     fn ui(&mut self, ui: &mut egui::Ui) {
         #[cfg(feature = "strata")]
         self.strata_ui_state();
+        self.inca_ui_state();
         // ZBrush: over the model the brush is the cursor. The system pointer hides while the
         // brush ring is drawn there or a stroke is under way; over the interface, the empty
         // canvas and its border it shows, so navigating stays visible.
@@ -10623,6 +10630,12 @@ impl App {
         {
             if actions.send_strata {self.request_strata(false);}
             if actions.update_strata {self.request_strata(true);}
+        }
+        if actions.send_inca {
+            self.request_inca(false);
+        }
+        if actions.update_inca {
+            self.request_inca(true);
         }
         if actions.send_slicer {
             self.send_to_slicer();
@@ -10935,6 +10948,7 @@ impl App {
         }
         #[cfg(feature = "strata")]
         self.run_strata();
+        self.run_inca();
         if self.pending_export {
             self.pending_export = false;
             self.export_obj_all();
@@ -11922,6 +11936,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(feature = "strata")]
     if args.iter().any(|a|a=="--selftest-strata"){strata_bridge::self_test();return;}
+    if args.iter().any(|a| a == "--inca-echo") {
+        std::process::exit(inca_bridge::echo());
+    }
     if args.iter().any(|a|a=="--version"||a=="-V") {
         println!("Klay {}",branding::VERSION);return;
     }
@@ -12054,6 +12071,11 @@ fn main() {
     app.workspace.persist = !app.automated;
     // Look for a newer release only in a normal run (not self-tests, demos, snapshots).
     app.workspace.updates_allowed = !app.automated && !args.iter().any(|a| a == "--no-update-check");
+    // Document › Inca listens on the user's bridge socket, except in automated runs (which
+    // may still use a bridge folder given in INCA_KLAY_BRIDGE_DIR).
+    if !app.automated || std::env::var_os("INCA_KLAY_BRIDGE_DIR").is_some() {
+        app.inca.start();
+    }
     // `--symmetry x,y,z,rz8`: start with these mirrors and radial symmetry (axis, count).
     if let Some(spec) = flag("--symmetry") {
         for part in spec.split(',').map(str::trim) {

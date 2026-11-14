@@ -123,6 +123,7 @@ licensed, and has no account or subscription.
 - **Import** OBJ, STL, GLB, glTF, FBX and ZBrush GoZ. Multipart scenes open as separate SubTools.
 - **OBJ round trips** keep faces, UVs and named groups. **Update from OBJ** brings a revised cage back with its sculpted detail.
 - **Export** OBJ, STL and glTF (`.glb`).
+- **Inca bridge** (Document › Inca): the Inca 3D studio sends meshes here and takes them back, GoZ style. A SubTool from Inca keeps its quads, n-gons and UVs; updating it from Inca keeps its subdivision levels when the polygons are the same. **Send to Inca** and **Update in Inca** go back at the base level or the shown level.
 - **3D Print** palette: real-world size, Check Mesh, and Send to your slicer.
 - **Projects** (`.klay`) save every SubTool with its levels, layers, polypaint, UVs and reference images.
 
@@ -181,6 +182,10 @@ Found a bug, or have a request? [Open an issue](https://github.com/ozzy-apps/kla
 Made with love by Ozzy ♥ · [MIT License](LICENSE)
 
 ## For developers
+
+### Inca bridge
+
+Document › Inca is built into every Klay. The protocol is the `inca-klay-bridge` crate in `crates/klay-bridge`, the same copy as in Inca: a package file (polygons, corner UVs, groups, colours, link ids, revisions, transforms, subdivision levels, SHA-256 hashes) in a private per-user folder (`$XDG_RUNTIME_DIR/inca-klay-bridge`), announced on each app's own socket (`inca.sock`, `klay.sock`). Change both copies together. `INCA_KLAY_BRIDGE_DIR` points both apps at another folder; `klay --inca-echo` is Klay's side of Inca's round-trip test (`scripts/klay-roundtrip.sh` in Inca). Links last for a Klay session. See Step 118 in `handoff.md`.
 
 ### Strata direct transfer (local source build)
 
