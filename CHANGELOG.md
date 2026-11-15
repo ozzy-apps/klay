@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.51.0 — 2026-11-15
 
 - **Inca bridge** (Document › Inca), on in every build: a two-way, GoZ-style link with the Inca 3D studio. Inca's **Send to Klay** starts Klay if needed and hands over its meshes; each becomes a SubTool with its quads and n-gons (kept as the original polygons for the way back), corner UVs and groups as polygroups, placed where it is in Inca. Sending the same object again updates its SubTool: when the polygons are the same only the cage moves and the subdivision levels and their sculpting stay on it; new polygons rebuild the SubTool. Each update is one undo step. In Klay, **Send to Inca** makes new Inca objects and **Update in Inca** goes into the linked ones, at the **base level** (Inca's polygons, so UVs, materials and modifiers stay in Inca) or the **shown level** (as quads, which Inca adds as a dense object or puts in place of the mesh). Inca's **Get from Klay** asks Klay for the linked SubTools. Links last for the session.
 - The protocol is the shared `inca-klay-bridge` crate (`crates/klay-bridge`, the same copy as in Inca): a package file in a private per-user folder (`$XDG_RUNTIME_DIR/inca-klay-bridge`, 0700) announced on each app's own socket (`inca.sock`, `klay.sock`, same user only), polygons with face sizes and corners, SHA-256 mesh and topology hashes, size limits (8 million vertices), protocol version 1.0.
