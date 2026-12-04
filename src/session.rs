@@ -7,12 +7,14 @@
 
 use crate::camera::Camera;
 use crate::fmt_count;
+use crate::mask::{self, MaskData, MaskOp, MaskStroke};
 use crate::mesh::SculptMesh;
 use crate::multires::Multires;
 use crate::sculpt::{Brush, BrushKind, History, StampSettings, Stroke, UndoStep};
 use crate::sculptris;
 use crate::subtool::SubTool;
-use crate::symmetry::Symmetry;
+use crate::surface_tools::{self, Gesture, Screen};
+use crate::symmetry::{Axis, MirrorPlane, Symmetry};
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -39,6 +41,11 @@ impl View<'_> {
     pub fn ray(&self, p: Vec2) -> (Vec3, Vec3) {
         let p = p - self.origin;
         self.camera.ray(p.x, p.y, self.size.x, self.size.y)
+    }
+
+    /// The projection gesture tools use: canvas pixels (pointer pixels minus `origin`).
+    pub fn screen(&self) -> Screen {
+        Screen { matrix: self.camera.view_proj(), size: self.size }
     }
 }
 
@@ -129,6 +136,8 @@ pub struct Session {
     pub sculptris_detail: f32,
     /// LazyMouse string length (pointer pixels) for the stroke in progress.
     pub lazy_radius: f32,
+    /// The mask brush stroke in progress.
+    pub mask_stroke: Option<MaskStroke>,
     /// Messages for the user (the host shows and drains them: [`Session::take_notices`]).
     pub notices: Vec<String>,
 }
@@ -172,6 +181,7 @@ impl Session {
             sculptris_at: Vec::new(),
             sculptris_detail: 0.0,
             lazy_radius: 0.0,
+            mask_stroke: None,
             notices: Vec::new(),
         }
     }
@@ -471,6 +481,116 @@ impl Session {
         }
         self.history.name_last(name);
     }
+
+    /// Mask › Mask All, Invert, Clear, Blur, Sharpen, Grow, Shrink and the rest, as one
+    /// undo step. Invert and Mask All act on what is shown: vertices of hidden polygons
+    /// keep their mask. Returns false when the mask did not change (no undo step).
+    pub fn mask_op(&mut self, op: MaskOp) -> bool {
+        let level = self.doc.active();
+        let mesh = self.doc.mesh_mut();
+        let new = mask::apply(mesh, op);
+        let new = if matches!(op, MaskOp::Invert | MaskOp::All) && !mesh.shown.is_empty() && !new.is_empty() {
+            let (old, shown) = (&mesh.mask, &mesh.shown);
+            new.par_iter()
+                .enumerate()
+                .map(|(v, &m)| if shown[v] != 0 { m } else { old.get(v).copied().unwrap_or(0) })
+                .collect()
+        } else {
+            new
+        };
+        let unchanged = new == mesh.mask
+            || (new.is_empty() && mesh.mask.iter().all(|&m| m == 0))
+            || (mesh.mask.is_empty() && new.iter().all(|&m| m == 0));
+        if unchanged {
+            return false;
+        }
+        let old = mask::replace(mesh, new);
+        self.history.push(UndoStep::Mask { level, data: MaskData::Whole(old) });
+        true
+    }
+
+    /// Start a mask brush stroke with mask brush `kind` (`erase`: Alt, unmask).
+    pub fn mask_begin(&mut self, erase: bool, symmetry: Symmetry, kind: BrushKind, assets: StampSettings) {
+        self.mask_stroke = Some(MaskStroke::begin(erase, symmetry).with_brush(kind, assets));
+    }
+
+    /// One mask dab at surface point `hit` with normal `normal`.
+    pub fn mask_dab_at(&mut self, brush: &Brush, hit: Vec3, normal: Vec3) {
+        if let Some(stroke) = self.mask_stroke.as_mut() {
+            stroke.dab_normal(self.doc.mesh_mut(), brush, hit, normal);
+        }
+    }
+
+    /// One mask dab under pointer point `at`; the surface point, or `None` off the model.
+    pub fn mask_move(&mut self, view: &View, at: Vec2, brush: &Brush) -> Option<Vec3> {
+        let (o, d) = view.ray(at);
+        let hit = self.doc.mesh().raycast(o, d)?;
+        self.mask_dab_at(brush, hit.point, hit.normal);
+        Some(hit.point)
+    }
+
+    /// End the mask stroke: one undo step when it changed the mask.
+    pub fn mask_end(&mut self) -> bool {
+        let Some(chunks) = self.mask_stroke.take().and_then(MaskStroke::end) else {
+            return false;
+        };
+        self.history.push(UndoStep::Mask { level: self.doc.active(), data: MaskData::Chunks(chunks) });
+        true
+    }
+
+    /// A finished cut that kept the topology (Clip brushes): one undo step named `name`.
+    fn finish_shape_stroke(&mut self, before: Option<crate::multires::ChunkData>, name: &str) -> bool {
+        let Some(before) = before else { return false };
+        let level = self.doc.active();
+        let chunks = self.doc.finish_stroke(level, before);
+        self.history.push(UndoStep::Stroke { level, chunks });
+        self.history.name_last(name);
+        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        true
+    }
+
+    /// ClipLine: flatten what lies beyond the drawn line onto its plane. `side` keeps X
+    /// symmetry: the mirror plane and the half (±1) the line was drawn on
+    /// ([`Session::clip_side`]).
+    pub fn clip_line(&mut self, screen: Screen, g: &Gesture, side: Option<(MirrorPlane, f32)>) -> bool {
+        let before = surface_tools::clip_line(self.doc.mesh_mut(), screen, g, side);
+        self.finish_shape_stroke(before, g.kind.name())
+    }
+
+    /// ClipRect / ClipCircle: push what lies outside the shape onto its border.
+    pub fn clip_shape(&mut self, screen: Screen, g: &Gesture, symmetry: Symmetry) -> bool {
+        let before = surface_tools::clip_shape(self.doc.mesh_mut(), screen, g, symmetry);
+        self.finish_shape_stroke(before, g.kind.name())
+    }
+
+    /// MaskRect, MaskLasso and the other mask shapes: mask (or with `g.alternate` unmask)
+    /// what the shape covers at `strength`, as one undo step.
+    pub fn mask_shape(&mut self, screen: Screen, g: &Gesture, strength: f32, symmetry: Symmetry) -> bool {
+        let Some(new) = surface_tools::mask_shape(self.doc.mesh(), screen, g, strength, symmetry) else {
+            return false;
+        };
+        let level = self.doc.active();
+        let old = mask::replace(self.doc.mesh_mut(), new);
+        self.history.push(UndoStep::Mask { level, data: MaskData::Whole(old) });
+        true
+    }
+
+    /// The half (+1 or -1 along X) a line gesture was drawn on, for X symmetry: the side of
+    /// most of the surface under the line, or, with no surface under it or as much on each
+    /// side, the side the camera is on.
+    pub fn clip_side(&self, view: &View, g: &Gesture) -> (MirrorPlane, f32) {
+        let mesh = self.doc.mesh();
+        let plane = MirrorPlane { axis: Axis::X, at: self.doc.bounds().center().x };
+        let sum: f32 = (0..=64)
+            .into_par_iter()
+            .filter_map(|k| {
+                let (o, d) = view.ray(g.start.lerp(g.end, k as f32 / 64.0) + view.origin);
+                mesh.raycast(o, d).map(|h| plane.distance(h.point).signum())
+            })
+            .sum();
+        let side = if sum != 0.0 { sum } else { plane.distance(view.camera.eye()) };
+        (plane, if side < 0.0 { -1.0 } else { 1.0 })
+    }
 }
 
 #[cfg(test)]
@@ -569,4 +689,52 @@ mod tests {
         assert!(!retessellated && s.mesh().triangle_count() == triangles);
         assert!(s.take_notices().iter().any(|n| n.starts_with("Sculptris Pro needs")));
     }
+
+    fn masked(s: &Session) -> usize {
+        s.mesh().mask.iter().filter(|&&m| m > 0).count()
+    }
+
+    #[test]
+    fn mask_ops_are_undo_steps_and_clearing_nothing_is_not() {
+        let mut s = sphere(32);
+        assert!(s.mask_op(MaskOp::All));
+        assert_eq!(masked(&s), s.mesh().vertex_count());
+        assert!(s.mask_op(MaskOp::Clear));
+        assert!(!s.mask_op(MaskOp::Clear), "clearing nothing is not an undo step");
+        s.history.undo(&mut s.doc);
+        assert_eq!(masked(&s), s.mesh().vertex_count());
+    }
+
+    #[test]
+    fn a_mask_stroke_masks_under_the_pointer_and_undoes() {
+        let mut s = sphere(48);
+        let camera = camera();
+        let view = View { camera: &camera, size: Vec2::splat(400.0), origin: Vec2::ZERO };
+        let brush = Brush { kind: BrushKind::MaskPen, radius: 0.15, strength: 1.0, ..Brush::default() };
+        s.mask_begin(false, false.into(), BrushKind::MaskPen, StampSettings::default());
+        for k in 0..10 {
+            // Off the equator: a ray in the plane of an edge ring can slip between triangles.
+            assert!(s.mask_move(&view, Vec2::new(170.0 + k as f32 * 6.0, 207.0), &brush).is_some(), "dab {k}");
+        }
+        assert!(s.mask_end());
+        let n = masked(&s);
+        assert!(n > 0 && n < s.mesh().vertex_count() / 4, "{n}");
+        assert!(s.mesh().positions.iter().zip(&s.mesh().mask).all(|(p, &m)| m == 0 || p.z > 0.0), "only the front is masked");
+        s.history.undo(&mut s.doc);
+        assert_eq!(masked(&s), 0);
+    }
+
+    #[test]
+    fn a_mask_rect_masks_what_it_covers() {
+        let mut s = sphere(48);
+        let camera = camera();
+        let view = View { camera: &camera, size: Vec2::splat(400.0), origin: Vec2::ZERO };
+        let mut g = Gesture::new(BrushKind::MaskRect, Vec2::new(0.0, 0.0), false);
+        g.update(Vec2::new(200.0, 400.0), false, false);
+        assert!(s.mask_shape(view.screen(), &g, 1.0, Symmetry::default()));
+        let left = s.mesh().positions.iter().zip(&s.mesh().mask).filter(|(p, m)| **m > 0 && p.x < 0.0).count();
+        let right = s.mesh().positions.iter().zip(&s.mesh().mask).filter(|(p, m)| **m > 0 && p.x > 0.05).count();
+        assert!(left > 0 && right == 0, "left {left}, right {right}");
+    }
 }
+

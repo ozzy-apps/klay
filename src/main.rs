@@ -855,7 +855,6 @@ struct App {
     /// subtool with this id; otherwise it stands at the subtool's centre, world-aligned.
     gizmo_place: Option<(u64, gizmo::Place)>,
     mask_press: Option<MaskPress>,
-    mask_stroke: Option<mask::MaskStroke>,
     gesture: Option<surface_tools::Gesture>,
 
     // UI state.
@@ -1057,7 +1056,6 @@ impl App {
             bool_refused: false,
             gizmo_place: None,
             mask_press: None,
-            mask_stroke: None,
             gesture: None,
             workspace: workspace::Workspace::new(),
             canvas_rect: egui::Rect::NOTHING,
@@ -1128,7 +1126,7 @@ impl App {
         self.session.stroke.is_some()
             || self.transpose.is_some()
             || self.mask_press.is_some()
-            || self.mask_stroke.is_some()
+            || self.session.mask_stroke.is_some()
             || self.gesture.is_some()
             || self.select.is_some()
             || self.curve_draw.is_some()
@@ -7139,7 +7137,7 @@ impl App {
                     self.left_press(false, false);
                 } else if k <= 30 {
                     self.cursor_moved(t.press + Vec2::new(0.25 * vp.y, 0.0) * (k as f32 / 30.0), false);
-                    if self.mask_stroke.is_some() {
+                    if self.session.mask_stroke.is_some() {
                         t.dabs.push(self.stroke_ms);
                     }
                 } else {
@@ -9465,35 +9463,7 @@ impl App {
     /// A whole-mask operation as one undo step (Masking palette, Ctrl + I / A / Shift + A,
     /// Ctrl + click). Returns false when it changed nothing.
     fn mask_op(&mut self, op: MaskOp) -> bool {
-        if self.busy() {
-            return false;
-        }
-        let level = self.session.doc.active();
-        let mesh = self.session.doc.mesh_mut();
-        let new = mask::apply(mesh, op);
-        // Invert and Mask All act on what is shown: vertices of hidden polygons only keep
-        // their mask.
-        let new = if matches!(op, MaskOp::Invert | MaskOp::All) && !mesh.shown.is_empty() && !new.is_empty() {
-            let (old, shown) = (&mesh.mask, &mesh.shown);
-            new.par_iter()
-                .enumerate()
-                .map(|(v, &m)| if shown[v] != 0 { m } else { old.get(v).copied().unwrap_or(0) })
-                .collect()
-        } else {
-            new
-        };
-        let unchanged = new == mesh.mask
-            || (new.is_empty() && mesh.mask.iter().all(|&m| m == 0))
-            || (mesh.mask.is_empty() && new.iter().all(|&m| m == 0));
-        if unchanged {
-            return false;
-        }
-        let old = mask::replace(mesh, new);
-        self.session.history.push(UndoStep::Mask {
-            level,
-            data: MaskData::Whole(old),
-        });
-        true
+        !self.busy() && self.session.mask_op(op)
     }
 
     /// The brush a held modifier strokes with, when it is not the brush itself (ZBrush
@@ -9515,22 +9485,10 @@ impl App {
         (shown != kind).then_some(shown)
     }
 
-    /// The half (+1 or -1 along X) a Clip Line was drawn on, for X symmetry: the side of
-    /// most of the surface under the guide line, or, with no surface under it or as much on
-    /// each side, the side the camera is on.
+    /// The half (+1 or -1 along X) a Clip Line was drawn on, for X symmetry.
     fn clip_symmetry(&self, g: &surface_tools::Gesture) -> (symmetry::MirrorPlane, f32) {
-        let (vp, cam, mesh) = (self.viewport(), &self.camera, self.mesh());
-        let plane = symmetry::MirrorPlane { axis: symmetry::Axis::X, at: self.session.doc.bounds().center().x };
-        let sum: f32 = (0..=64)
-            .into_par_iter()
-            .filter_map(|k| {
-                let p = g.start.lerp(g.end, k as f32 / 64.0);
-                let (o, d) = cam.ray(p.x, p.y, vp.x, vp.y);
-                mesh.raycast(o, d).map(|h| plane.distance(h.point).signum())
-            })
-            .sum();
-        let side = if sum != 0.0 { sum } else { plane.distance(self.camera.eye()) };
-        (plane, if side < 0.0 { -1.0 } else { 1.0 })
+        let view = session::View { camera: &self.camera, size: self.viewport(), origin: self.canvas_origin() };
+        self.session.clip_side(&view, g)
     }
 
     fn surface_screen(&self) -> surface_tools::Screen {
@@ -9574,25 +9532,15 @@ impl App {
             self.mask_op(if surface {if g.alternate{MaskOp::Sharpen}else{MaskOp::Blur}}else{MaskOp::Invert});
             return true;
         }
-        let screen=self.surface_screen();let level=self.session.doc.active();
+        let screen=self.surface_screen();
         match g.kind {
             BrushKind::ClipLine => {
                 let symmetry=self.workspace.symmetry.then(||self.clip_symmetry(&g));
-                if let Some(before)=surface_tools::clip_line(self.session.doc.mesh_mut(),screen,&g,symmetry) {
-                    let chunks=self.session.doc.finish_stroke(level,before);
-                    self.session.history.push(UndoStep::Stroke {level,chunks});
-                    self.session.history.name_last(g.kind.name());
-                    self.session.subtools[self.session.active_tool].bounds=self.session.doc.bounds();
-                }
+                self.session.clip_line(screen,&g,symmetry);
             }
             BrushKind::ClipRect | BrushKind::ClipCircle => {
                 let symmetry = self.sculpt_symmetry();
-                if let Some(before)=surface_tools::clip_shape(self.session.doc.mesh_mut(),screen,&g,symmetry) {
-                    let chunks=self.session.doc.finish_stroke(level,before);
-                    self.session.history.push(UndoStep::Stroke {level,chunks});
-                    self.session.history.name_last(g.kind.name());
-                    self.session.subtools[self.session.active_tool].bounds=self.session.doc.bounds();
-                }
+                self.session.clip_shape(screen,&g,symmetry);
             }
             BrushKind::SelectRect | BrushKind::SelectLasso => {
                 if g.tiny() {
@@ -9622,10 +9570,9 @@ impl App {
             }
             BrushKind::TrimRect | BrushKind::TrimCircle | BrushKind::TrimLasso => self.trim_shape(&g),
             _ => {
-                if let Some(new)=surface_tools::mask_shape(self.session.doc.mesh(),screen,&g,self.workspace.settings_of(&self.session.brush,g.kind).strength,self.sculpt_symmetry()) {
-                    let old=mask::replace(self.session.doc.mesh_mut(),new);
-                    self.session.history.push(UndoStep::Mask {level,data:MaskData::Whole(old)});
-                }
+                let strength=self.workspace.settings_of(&self.session.brush,g.kind).strength;
+                let symmetry=self.sculpt_symmetry();
+                self.session.mask_shape(screen,&g,strength,symmetry);
             }
         }
         self.update_hover();true
@@ -9654,20 +9601,18 @@ impl App {
     /// One mask dab under the cursor.
     fn mask_dab(&mut self) {
         let t = Instant::now();
-        let (o, d) = self.cursor_ray();
-        let Some(hit) = self.mesh().raycast(o, d) else {
+        let brush = self.at_pressure(self.workspace.brush_for(&self.session.brush, self.workspace.mask_brush));
+        let (size, origin, cursor) = (self.viewport(), self.canvas_origin(), self.cursor);
+        let view = session::View { camera: &self.camera, size, origin };
+        let Some(hit) = self.session.mask_move(&view, cursor, &brush) else {
             return;
         };
-        let brush = self.at_pressure(self.workspace.brush_for(&self.session.brush, self.workspace.mask_brush));
-        if let Some(stroke) = self.mask_stroke.as_mut() {
-            stroke.dab_normal(self.session.doc.mesh_mut(), &brush, hit.point, hit.normal);
-        }
-        self.hover = Some(hit.point);
+        self.hover = Some(hit);
         self.stroke_ms = t.elapsed().as_secs_f32() * 1000.0;
     }
 
     fn mask_move(&mut self) {
-        if self.mask_stroke.is_some() {
+        if self.session.mask_stroke.is_some() {
             self.mask_dab();
             return;
         }
@@ -9688,32 +9633,25 @@ impl App {
         }
         // A drag on the model: paint from the press point on.
         self.mask_press = None;
-        let mut stroke = mask::MaskStroke::begin(press.alt, self.sculpt_symmetry())
-            .with_brush(press.kind,self.workspace.assets.clone());
+        let symmetry = self.sculpt_symmetry();
+        self.session.mask_begin(press.alt, symmetry, press.kind, self.workspace.assets.clone());
         let brush = self.at_pressure(self.workspace.brush_for(&self.session.brush, press.kind));
-        stroke.dab_normal(self.session.doc.mesh_mut(), &brush, hit, press.normal);
-        self.mask_stroke = Some(stroke);
+        self.session.mask_dab_at(&brush, hit, press.normal);
         self.mask_dab();
     }
 
     fn end_mask(&mut self) {
-        if let Some(stroke) = self.mask_stroke.take() {
-            if let Some(chunks) = stroke.end() {
-                self.session.history.push(UndoStep::Mask {
-                    level: self.session.doc.active(),
-                    data: MaskData::Chunks(chunks),
-                });
-            }
-        }
+        self.session.mask_end();
         let Some(press) = self.mask_press.take() else {
             return;
         };
         if press.direct && !press.moved {
             if let Some(hit)=press.hit {
-                let mut stroke=mask::MaskStroke::begin(press.alt,self.sculpt_symmetry())
-                    .with_brush(press.kind,self.workspace.assets.clone());
-                stroke.dab_normal(self.session.doc.mesh_mut(),&self.session.brush,hit,press.normal);
-                if let Some(chunks)=stroke.end() {self.session.history.push(UndoStep::Mask {level:self.session.doc.active(),data:MaskData::Chunks(chunks)});}
+                let symmetry=self.sculpt_symmetry();
+                self.session.mask_begin(press.alt,symmetry,press.kind,self.workspace.assets.clone());
+                let brush=self.session.brush;
+                self.session.mask_dab_at(&brush,hit,press.normal);
+                self.session.mask_end();
             }
             return;
         }
@@ -9768,7 +9706,7 @@ impl App {
             if let Some(sp) = self.workspace.spotlight.as_mut() {
                 sp.place.center = centre + (self.cursor - start) / size.max(Vec2::ONE);
             }
-        } else if self.mask_press.is_some() || self.mask_stroke.is_some() {
+        } else if self.mask_press.is_some() || self.session.mask_stroke.is_some() {
             self.mask_move();
         } else if self.curve_draw.is_some() {
             let p = self.cursor - self.canvas_origin();
@@ -10132,7 +10070,7 @@ impl App {
         // brush ring is drawn there or a stroke is under way; over the interface, the empty
         // canvas and its border it shows, so navigating stays visible.
         // Shape gestures (mask shapes, Clip Line) keep the pointer: it marks their corners.
-        let sculpting = self.session.stroke.is_some() || self.mask_stroke.is_some() || self.curve_draw.is_some();
+        let sculpting = self.session.stroke.is_some() || self.session.mask_stroke.is_some() || self.curve_draw.is_some();
         let ring = self.hover.is_some() && self.workspace.mode == Mode::Draw && !self.in_canvas_border() && self.gesture.is_none() && !self.session.brush.kind.is_shape() && !self.session.brush.kind.is_zmodeler();
         if (sculpting || ring) && !ui.ctx().is_pointer_over_egui() && !self.workspace.modal_open() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);

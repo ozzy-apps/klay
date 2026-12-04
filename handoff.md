@@ -1079,6 +1079,13 @@ The user shared four reference images of hand-made / Quad Remesher-quality chara
 - Still open: the rifle and dropship remesh but poorly (rifle 27.8% bad, 706 folded; dropship 23.8%, 397): parts thinner than a quad at 10k; Detect Edges keeps only 4 of 17,020 sharp edges on the Meshy rifle (clean_lines drops nearly all of Meshy's broken edges), so hard surfaces get no edge loops. The brute's limbs are not tubes (length under 1.2 × girth: bulky arms, short legs); grey's face is too far from human proportions for the nest (falls back to the old eye and mouth insets) and its body overshoots the count (15.6k for 10k).
 - Verified: all 469 tests; six shapes, bust, bust loops, blob eyes identical; T-pose 5k/10k/20k byte-identical to the committed default.
 
+## Step 121 — Session, slice 2: masking and the gesture shapes (2026-12-04, branch `klay-core`)
+
+- **On `Session` now:** `mask_op(MaskOp)` (Mask All, Invert, Clear, Blur, Sharpen and the rest, as one undo step; false when nothing changed). The mask brush stroke: `mask_begin(erase, symmetry, kind, assets)`, `mask_dab_at(brush, hit, normal)`, `mask_move(view, at, brush) -> Option<hit>`, `mask_end()`; the `mask_stroke` field moved too. The gesture tools that only change the mesh: `clip_line`, `clip_shape` and `mask_shape(screen, gesture, strength, symmetry)`, each one named undo step, and `clip_side(view, gesture)` (ClipLine's half for X symmetry). `View::screen()` gives the `surface_tools::Screen` they take.
+- **Stays in `App`:** how a press is read (`MaskPress`: Ctrl, Alt, direct mask brushes, the 4-pixel decision, the Wedge-on-background drag) and the `Gesture` being drawn with its preview, because Inca maps modifiers differently (Ctrl adds to the selection there). Select, Trim, Slice and Knife gestures still end in App ops (`select_tris`, `isolate_group`, `show_all`, `topology_op`, `trim_shape`); they move with visibility and topology in the `run(Action)` slice.
+- **Tests:** 3 new `session::tests` (mask ops and their undo, a mask stroke on the front only and its undo, a MaskRect covering one half). `cargo test -p klay-core`: 327 passed. `cargo test --bin klay`: 164 passed, the same 3 pre-existing failures. `--selftest-mask`, `-surface` and `-brushes` pass.
+- **Seen in passing:** `SculptMesh::raycast` can miss when the ray lies exactly in the plane of an edge ring (a UV sphere's equator seen straight on, pointer exactly level with it). A real pointer rarely lands there, but a watertight triangle test would close it.
+
 ## Step 120 — Session, slice 1: the document and the stroke pipeline (2026-12-04, branch `klay-core`)
 
 Phase 2 of the Inca integration (carving a windowless `Session` out of `App`), first slice. No behaviour change in Klay.
