@@ -3254,13 +3254,15 @@ impl App {
     /// the GPU along: when the shown level had nothing waiting for upload its GPU copy is
     /// mapped in place rather than uploaded again (184 MB at 15M vertices).
     fn transform_doc(&mut self, map: &Affine, f: impl FnOnce(&mut Self)) {
-        let clean = self
-            .session.doc
-            .mesh()
-            .chunks
-            .iter()
-            .all(|c| !c.dirty_pos && !c.dirty_nrm);
+        let clean = self.session.gpu_clean();
         f(self);
+        self.gpu_transformed(map, clean);
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
+    }
+
+    /// The active subtool's levels were all mapped by `map`: map the GPU copy in place when
+    /// it was `clean` (nothing waited for upload), or else fix up its normals' scale.
+    fn gpu_transformed(&mut self, map: &Affine, clean: bool) {
         if let Some(gfx) = self.gfx.as_mut() {
             if clean {
                 gfx.transform_level(self.session.doc.mesh_mut(), map);
@@ -3268,7 +3270,6 @@ impl App {
                 gfx.rescale_normals(map.area_factor());
             }
         }
-        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
     }
 
     /// Symmetry is centered on the entire active SubTool, including hidden pieces.
@@ -7309,26 +7310,13 @@ impl App {
         if self.job_blocks("Divide") || self.busy() {
             return;
         }
-        if !self.session.doc.layers.list.is_empty() {
-            self.workspace.notify("Bake or delete the layers before Divide · Mesh › Layers");
-            return;
-        }
-        if !self.session.doc.can_divide() {
-            self.workspace.notify(format!(
-                "Next level would have {} vertices, over the budget of {}",
-                fmt_count(self.session.doc.next_vertex_count()),
-                fmt_count(self.session.doc.budget)
-            ));
-            return;
-        }
-        if let Some(why) = self.session.doc.divide_blocker() {
-            self.workspace.notify(format!("Divide: the mesh {why}"));
-            return;
-        }
-        let t = Instant::now();
-        self.session.doc.divide_with(self.workspace.subdiv_smt, self.workspace.subdiv_suv);
-        let ms = t.elapsed().as_secs_f32() * 1000.0;
-        self.session.history.push(UndoStep::Divide(None));
+        let ms = match self.session.divide(self.workspace.subdiv_smt, self.workspace.subdiv_suv) {
+            Ok(ms) => ms,
+            Err(why) => {
+                self.workspace.notify(why);
+                return;
+            }
+        };
         self.show_active_level();
         self.status = format!(
             "Level {}: {} vertices, divided in {:.0} ms",
@@ -7341,16 +7329,17 @@ impl App {
 
     /// Show another subdivision level (ZBrush: D up, Shift + D down).
     fn set_level(&mut self, level: usize) {
-        if self.busy() || level == self.session.doc.active() || level > self.session.doc.top() {
+        if self.busy() {
             return;
         }
-        if self.session.doc.layers.rec.is_some() {
-            self.workspace.notify("A layer is recording · stop REC to change the level (layers live on the highest one)");
-            return;
-        }
-        let t = Instant::now();
-        self.session.doc.set_active(level);
-        let ms = t.elapsed().as_secs_f32() * 1000.0;
+        let ms = match self.session.set_level(level) {
+            Ok(Some(ms)) => ms,
+            Ok(None) => return,
+            Err(why) => {
+                self.workspace.notify(why);
+                return;
+            }
+        };
         self.show_active_level();
         self.status = format!(
             "Level {} of {}: {} vertices ({:.1} ms)",
@@ -7773,26 +7762,15 @@ impl App {
             return;
         }
         for _ in 0..by.unsigned_abs() {
-            let (can, map) = if by < 0 {
-                (self.session.history.can_undo(), self.session.history.next_undo_map())
-            } else {
-                (self.session.history.can_redo(), self.session.history.next_redo_map())
-            };
-            if !can {
+            let Some(stepped) = self.session.history_step(by < 0) else {
                 break;
-            }
-            // A placed gizmo goes back and forth with the model.
-            if let (Some(m), Some((_, place))) = (map, self.gizmo_place.as_mut()) {
-                *place = place.mapped(&m);
-            }
-            let step = |app: &mut Self| {
-                let guides = &mut app.session.subtools[app.session.active_tool].guides;
-                app.session.history.step_with_guides(&mut app.session.doc, guides, by < 0);
             };
-            if let Some(map) = map {
-                self.transform_doc(&map, step);
-            } else {
-                step(self);
+            if let Some(map) = stepped.map {
+                // A placed gizmo goes back and forth with the model.
+                if let Some((_, place)) = self.gizmo_place.as_mut() {
+                    *place = place.mapped(&map);
+                }
+                self.gpu_transformed(&map, stepped.gpu_clean);
             }
         }
         self.show_active_level();

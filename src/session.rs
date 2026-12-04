@@ -15,6 +15,7 @@ use crate::sculptris;
 use crate::subtool::SubTool;
 use crate::surface_tools::{self, Gesture, Screen};
 use crate::symmetry::{Axis, MirrorPlane, Symmetry};
+use crate::transform::Affine;
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -76,6 +77,17 @@ pub struct Retessellated {
     pub verts: usize,
     pub tris: usize,
     pub generation: u64,
+}
+
+/// One undo or redo step that was taken.
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryStepped {
+    /// The step mapped every level by this (a Transform: Deformation, Transpose, gizmo):
+    /// the host maps what follows the model (a placed gizmo) and its GPU copy.
+    pub map: Option<Affine>,
+    /// With `map`: the shown level had nothing waiting for upload before the step, so its
+    /// GPU copy can be mapped in place rather than uploaded again.
+    pub gpu_clean: bool,
 }
 
 /// What one stroke step did, for the host to draw.
@@ -591,6 +603,68 @@ impl Session {
         let side = if sum != 0.0 { sum } else { plane.distance(view.camera.eye()) };
         (plane, if side < 0.0 { -1.0 } else { 1.0 })
     }
+
+    /// Every chunk of the shown level is on the GPU as it is (nothing waits for upload).
+    pub fn gpu_clean(&self) -> bool {
+        self.doc.mesh().chunks.iter().all(|c| !c.dirty_pos && !c.dirty_nrm)
+    }
+
+    /// Undo (`undo`) or redo one step of the active subtool's history, ZRemesher guides
+    /// included. `None` when there is nothing to undo or redo. The host shows the active
+    /// level again afterwards (a step can change the level or rebuild the stack).
+    pub fn history_step(&mut self, undo: bool) -> Option<HistoryStepped> {
+        let (can, map) = if undo {
+            (self.history.can_undo(), self.history.next_undo_map())
+        } else {
+            (self.history.can_redo(), self.history.next_redo_map())
+        };
+        if !can {
+            return None;
+        }
+        let gpu_clean = map.is_some() && self.gpu_clean();
+        let guides = &mut self.subtools[self.active_tool].guides;
+        self.history.step_with_guides(&mut self.doc, guides, undo);
+        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        Some(HistoryStepped { map, gpu_clean })
+    }
+
+    /// Add a subdivision level above the top one and make it active (ZBrush: Ctrl + D),
+    /// as one undo step. `smooth` / `smooth_uv`: Geometry › SMT / SUV. Returns how long it
+    /// took (ms), or why it cannot.
+    pub fn divide(&mut self, smooth: bool, smooth_uv: bool) -> Result<f32, String> {
+        if !self.doc.layers.list.is_empty() {
+            return Err("Bake or delete the layers before Divide · Mesh › Layers".into());
+        }
+        if !self.doc.can_divide() {
+            return Err(format!(
+                "Next level would have {} vertices, over the budget of {}",
+                fmt_count(self.doc.next_vertex_count()),
+                fmt_count(self.doc.budget)
+            ));
+        }
+        if let Some(why) = self.doc.divide_blocker() {
+            return Err(format!("Divide: the mesh {why}"));
+        }
+        let t = Instant::now();
+        self.doc.divide_with(smooth, smooth_uv);
+        self.history.push(UndoStep::Divide(None));
+        Ok(t.elapsed().as_secs_f32() * 1000.0)
+    }
+
+    /// Make subdivision level `level` the active one (ZBrush: D up, Shift + D down).
+    /// `Ok(None)` when it already is or there is no such level; otherwise how long it took
+    /// (ms), or why it cannot.
+    pub fn set_level(&mut self, level: usize) -> Result<Option<f32>, String> {
+        if level == self.doc.active() || level > self.doc.top() {
+            return Ok(None);
+        }
+        if self.doc.layers.rec.is_some() {
+            return Err("A layer is recording · stop REC to change the level (layers live on the highest one)".into());
+        }
+        let t = Instant::now();
+        self.doc.set_active(level);
+        Ok(Some(t.elapsed().as_secs_f32() * 1000.0))
+    }
 }
 
 #[cfg(test)]
@@ -735,6 +809,48 @@ mod tests {
         let left = s.mesh().positions.iter().zip(&s.mesh().mask).filter(|(p, m)| **m > 0 && p.x < 0.0).count();
         let right = s.mesh().positions.iter().zip(&s.mesh().mask).filter(|(p, m)| **m > 0 && p.x > 0.05).count();
         assert!(left > 0 && right == 0, "left {left}, right {right}");
+    }
+
+    #[test]
+    fn undo_and_redo_step_through_strokes_and_levels() {
+        let mut s = sphere(24);
+        let base = s.mesh().positions.clone();
+        assert!(s.divide(true, false).is_ok());
+        assert_eq!(s.doc.active(), 1);
+        let divided = s.mesh().positions.clone();
+        let brush = Brush { kind: BrushKind::Inflate, radius: 0.3, strength: 0.6, ..Brush::default() };
+        drag(&mut s, brush, settings());
+        let sculpted = s.mesh().positions.clone();
+        assert_ne!(sculpted, divided);
+        assert!(s.set_level(0).unwrap().is_some());
+        assert_eq!(s.doc.active(), 0);
+        assert_eq!(s.set_level(0), Ok(None), "already there");
+        assert!(s.set_level(1).unwrap().is_some());
+        let back = s.mesh().positions.clone();
+        let drift = back.iter().zip(&sculpted).map(|(a, b)| a.distance(*b)).fold(0.0f32, f32::max);
+        assert!(drift < 1e-5, "down a level and back rebuilds level 1 from its details: {drift}");
+        let sculpted = back;
+        let stepped = s.history_step(true).expect("the stroke undoes");
+        assert!(stepped.map.is_none());
+        assert_eq!(s.mesh().positions, divided);
+        s.history_step(false).expect("and redoes");
+        // Redo replays the stroke onto the level: equal up to float rounding.
+        let redone = s.mesh().positions.iter().zip(&sculpted).map(|(a, b)| a.distance(*b)).fold(0.0f32, f32::max);
+        assert!(redone < 1e-6, "{redone}");
+        s.history_step(true);
+        s.history_step(true).expect("Divide undoes");
+        assert_eq!((s.doc.count(), s.doc.active()), (1, 0));
+        assert_eq!(s.mesh().positions, base);
+        assert!(s.history_step(true).is_none(), "nothing left to undo");
+    }
+
+    #[test]
+    fn divide_refuses_past_the_budget() {
+        let (p, i) = Primitive::Sphere.build(24, 1.0);
+        let mut s = Session::new(SculptMesh::from_raw(p, i), "Sphere 1".into(), 5_000);
+        let err = s.divide(true, false).unwrap_err();
+        assert!(err.starts_with("Next level would have"), "{err}");
+        assert_eq!(s.doc.count(), 1);
     }
 }
 
