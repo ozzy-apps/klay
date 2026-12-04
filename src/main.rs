@@ -5863,7 +5863,7 @@ impl App {
             app.selftest_groups_state.1 &= pass;
             log::info!("selftest: {what} ({})", if pass { "ok" } else { "FAIL" });
         };
-        let drawn = |app: &Self| app.gfx.as_ref().map_or(0, Gfx::drawn_triangles);
+        let drawn = |app: &Self| app.gfx.as_ref().map_or(0, |g| g.drawn_triangles());
         let solid = |app: &Self| {
             let m = app.mesh();
             let euler = m.vertex_count() as i64 - m.edge_count() as i64 + m.triangle_count() as i64;
@@ -5957,7 +5957,7 @@ impl App {
             }
             1 => {
                 let kept = self.selftest_groups_state.0;
-                let drawn = self.gfx.as_ref().map_or(0, Gfx::drawn_triangles);
+                let drawn = self.gfx.as_ref().map_or(0, |g| g.drawn_triangles());
                 check(self, &format!("GPU draws {} visible triangles", fmt_count(drawn)), drawn == kept);
                 if let Some(gfx) = &self.gfx {
                     let (draw, groups) = gfx.marks_bytes();
@@ -5984,7 +5984,7 @@ impl App {
             }
             _ => {
                 let total = self.mesh().triangle_count();
-                let drawn = self.gfx.as_ref().map_or(0, Gfx::drawn_triangles);
+                let drawn = self.gfx.as_ref().map_or(0, |g| g.drawn_triangles());
                 check(self, &format!("GPU draws all {} triangles again", fmt_count(drawn)), drawn == total);
                 let t = Instant::now();
                 self.session.history.undo(&mut self.session.doc);
@@ -6056,8 +6056,8 @@ impl App {
             "selftest: active stack {} MB in RAM, parked {} MB in RAM, stand-ins {} MB on GPU, active levels {} MB on GPU",
             self.session.doc.bytes() / 1_000_000,
             self.session.subtools.iter().filter_map(|t| t.parked.as_ref()).map(|p| p.packed.bytes() + p.history.bytes()).sum::<usize>() / 1_000_000,
-            self.gfx.as_ref().map_or(0, Gfx::stand_in_bytes) / 1_000_000,
-            self.gfx.as_ref().map_or(0, Gfx::level_bytes) / 1_000_000,
+            self.gfx.as_ref().map_or(0, |g| g.stand_in_bytes()) / 1_000_000,
+            self.gfx.as_ref().map_or(0, |g| g.level_bytes()) / 1_000_000,
         );
         self.cursor = saved;
         log::info!("selftest: {}", if ok { "all passed" } else { "FAILED" });
@@ -6210,7 +6210,7 @@ impl App {
                     log::info!("selftest-transpose: three undos restore the subtool to {err:.1e} ({})", if pass { "ok" } else { "FAIL" });
                     // The GPU copy was mapped in place six times, never uploaded: it has to
                     // agree with the CPU.
-                    if let Some(gpu) = self.gfx.as_ref().and_then(Gfx::read_positions) {
+                    if let Some(gpu) = self.gfx.as_ref().and_then(|g| g.read_positions()) {
                         let err = worst(&gpu, &self.session.doc.mesh().positions);
                         let pass = err < 1e-4;
                         t.ok &= pass;
@@ -6362,7 +6362,7 @@ impl App {
             let gpu = app
                 .gfx
                 .as_ref()
-                .and_then(Gfx::read_positions)
+                .and_then(|g| g.read_positions())
                 .unwrap_or_default();
             let cpu = &app.mesh().positions;
             assert_eq!(gpu.len(), cpu.len(), "{kind:?} GPU vertex count");
@@ -6464,7 +6464,7 @@ impl App {
             28 => self.left_release(),
             34 => {
                 assert!(self.mesh().positions == t.original, "{kind:?} smaller than a polygon moved the mesh");
-                let gpu = self.gfx.as_ref().and_then(Gfx::read_positions).unwrap_or_default();
+                let gpu = self.gfx.as_ref().and_then(|g| g.read_positions()).unwrap_or_default();
                 assert!(gpu.len() == t.original.len() && gpu.iter().zip(&t.original).all(|(a, b)| a.distance(*b) < 1e-6), "{kind:?} GPU copy");
                 log::info!("selftest-brushes: {} smaller than a polygon does nothing, no crash (ok)", kind.name());
                 t.index += 1;
@@ -6498,17 +6498,17 @@ impl App {
                 t.painted=self.mesh().colors.clone();
                 check(t,"texture painted through canvas input",t.painted.iter().any(|c|c[3]>0));
                 check(t,"RGB mode preserves positions",self.mesh().positions==t.original);
-                let gpu=self.gfx.as_ref().and_then(Gfx::read_colors).unwrap_or_default();
+                let gpu=self.gfx.as_ref().and_then(|g| g.read_colors()).unwrap_or_default();
                 check(t,"GPU paint matches CPU",gpu==t.painted);
                 self.session.history.undo(&mut self.session.doc);self.show_active_level();
             },
             42=>{
-                let gpu=self.gfx.as_ref().and_then(Gfx::read_colors).unwrap_or_default();
+                let gpu=self.gfx.as_ref().and_then(|g| g.read_colors()).unwrap_or_default();
                 check(t,"undo clears CPU and GPU paint",self.mesh().colors.iter().all(|c|c[3]==0)&&gpu.iter().all(|c|c[3]==0)&&gpu.len()==t.original.len());
                 self.session.history.redo(&mut self.session.doc);self.show_active_level();
             },
             49=>{
-                let gpu=self.gfx.as_ref().and_then(Gfx::read_colors).unwrap_or_default();
+                let gpu=self.gfx.as_ref().and_then(|g| g.read_colors()).unwrap_or_default();
                 check(t,"redo restores exact CPU and GPU paint",self.mesh().colors==t.painted&&gpu==t.painted);
                 assert!(t.ok,"native RGB painting self-test failed");
                 log::info!("selftest-paint: all passed");return true;
@@ -6656,7 +6656,7 @@ impl App {
             _ => {
                 let t = std::mem::take(&mut self.selftest_curve_state);
                 self.selftest_curve_state.ok = t.ok;
-                if let Some(gpu) = self.gfx.as_ref().and_then(Gfx::read_positions) {
+                if let Some(gpu) = self.gfx.as_ref().and_then(|g| g.read_positions()) {
                     let d = max_diff(&gpu[..t.bent.len()], &t.bent);
                     check(self, &format!("GPU copy of the bent result matches the CPU ({d:.1e})"), d < 1e-5);
                 }
@@ -6818,7 +6818,7 @@ impl App {
             _ => {
                 let t = std::mem::take(&mut self.selftest_curve_state);
                 self.selftest_curve_state.ok = t.ok;
-                if let Some(gpu) = self.gfx.as_ref().and_then(Gfx::read_positions) {
+                if let Some(gpu) = self.gfx.as_ref().and_then(|g| g.read_positions()) {
                     let d = if gpu.len() >= t.bent.len() { max_diff(&gpu[..t.bent.len()], &t.bent) } else { f32::INFINITY };
                     check(self, &format!("GPU copy of the model with its tubes matches the CPU ({d:.1e})"), d < 1e-6);
                 }
@@ -6893,7 +6893,7 @@ impl App {
             _ => {
                 let t = std::mem::take(&mut self.selftest_curve_state);
                 self.selftest_curve_state.ok = t.ok;
-                if let Some(gpu) = self.gfx.as_ref().and_then(Gfx::read_positions) {
+                if let Some(gpu) = self.gfx.as_ref().and_then(|g| g.read_positions()) {
                     let d = if gpu.len() >= t.bent.len() { max_diff(&gpu[..t.bent.len()], &t.bent) } else { f32::INFINITY };
                     check(self, &format!("GPU copy of the model with its inserts matches the CPU ({d:.1e})"), d < 1e-6);
                 }
@@ -6965,7 +6965,7 @@ impl App {
             _ => {
                 let t = std::mem::take(&mut self.selftest_curve_state);
                 self.selftest_curve_state.ok = t.ok;
-                if let Some(gpu) = self.gfx.as_ref().and_then(Gfx::read_positions) {
+                if let Some(gpu) = self.gfx.as_ref().and_then(|g| g.read_positions()) {
                     let d = if gpu.len() >= t.bent.len() { max_diff(&gpu[..t.bent.len()], &t.bent) } else { f32::INFINITY };
                     check(self, &format!("GPU copy matches the CPU ({d:.1e})"), d < 1e-6);
                 }
@@ -7006,7 +7006,7 @@ impl App {
         };
         let faces = |app: &Self| app.zmodel.as_ref().map_or(0, |z| z.poly.faces.len());
         let gpu_ok = |app: &Self| {
-            app.gfx.as_ref().and_then(Gfx::read_positions).is_none_or(|g| {
+            app.gfx.as_ref().and_then(|g| g.read_positions()).is_none_or(|g| {
                 let m = app.session.doc.mesh();
                 g.len() >= m.vertex_count() && g.iter().zip(&m.positions).all(|(a, b)| a.distance(*b) < 1e-6)
             })
@@ -7155,7 +7155,7 @@ impl App {
                     t.shaded.push(dt);
                 }
                 if k == 60 {
-                    let gpu = self.gfx.as_ref().and_then(Gfx::read_mask).unwrap_or_default();
+                    let gpu = self.gfx.as_ref().and_then(|g| g.read_mask()).unwrap_or_default();
                     let cpu = &self.session.doc.mesh().mask;
                     check(t, "GPU mask matches the CPU", gpu.len() >= cpu.len() && gpu[..cpu.len()] == cpu[..]);
                     next(t);
@@ -7232,7 +7232,7 @@ impl App {
                         }
                     }
                     check(t, &format!("masked move: fully masked vertices moved {held:.1e}, free ones up to {moved:.3}"), held < 1e-4 && moved > 0.05);
-                    if let Some(gpu) = self.gfx.as_ref().and_then(Gfx::read_positions) {
+                    if let Some(gpu) = self.gfx.as_ref().and_then(|g| g.read_positions()) {
                         let err = gpu.iter().zip(&mesh.positions).map(|(p, q)| (*p - *q).length()).fold(0.0f32, f32::max);
                         check(t, &format!("GPU positions match the CPU after the masked move ({err:.1e})"), err < 1e-4);
                     }
@@ -10061,8 +10061,8 @@ impl App {
         let level = self.session.doc.active();
         let next_level_vertices = self.session.doc.next_vertex_count();
         let levels_bytes = self.session.doc.bytes();
-        let gpu_level_bytes = self.gfx.as_ref().map_or(0, Gfx::level_bytes);
-        let stand_in_bytes = self.gfx.as_ref().map_or(0, Gfx::stand_in_bytes);
+        let gpu_level_bytes = self.gfx.as_ref().map_or(0, |g| g.level_bytes());
+        let stand_in_bytes = self.gfx.as_ref().map_or(0, |g| g.stand_in_bytes());
         let rows: Vec<SubToolRow> = self
             .session.subtools
             .iter()
@@ -10160,7 +10160,7 @@ impl App {
                     .map(|g| g.adapter_name.as_str())
                     .unwrap_or(""),
                 drawn: self.gfx.as_ref().and_then(|g| g.drawn),
-                points_supported: self.gfx.as_ref().is_some_and(Gfx::points_supported),
+                points_supported: self.gfx.as_ref().is_some_and(|g| g.points_supported()),
                 axes: {
                     let (r, u, f) = (self.camera.right(), self.camera.up(), self.camera.forward());
                     [Vec3::X, Vec3::Y, Vec3::Z].map(|v| [v.dot(r), v.dot(u), -v.dot(f)])
@@ -10178,7 +10178,7 @@ impl App {
                 hidden,
                 creases,
                 frozen_levels,
-                polyframe_supported: self.gfx.as_ref().is_none_or(Gfx::group_overlay_supported),
+                polyframe_supported: self.gfx.as_ref().is_none_or(|g| g.group_overlay_supported()),
                 wedge: &mut self.wedge,
                 wedge_on,
                 wedge_refusal: wedge_refusal.as_deref(),
@@ -10839,7 +10839,7 @@ impl App {
             // Skip the first frames: they include the upload and the first normal pass.
             let acc = if left <= TOTAL { acc + dt * 1000.0 } else { acc };
             if left == 0 {
-                let culled = match self.gfx.as_ref().and_then(Gfx::read_cull_counts) {
+                let culled = match self.gfx.as_ref().and_then(|g| g.read_cull_counts()) {
                     Some(c) => format!(
                         ", culling drew {} of {} chunks as triangles ({} of {} triangles) and {} as points ({} vertices)",
                         c.chunks,

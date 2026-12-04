@@ -46,7 +46,7 @@ impl App {
             let gpu = app
                 .gfx
                 .as_ref()
-                .and_then(Gfx::read_positions)
+                .and_then(|g| g.read_positions())
                 .unwrap_or_default();
             assert_eq!(gpu.len(), app.mesh().vertex_count());
             assert!(
@@ -58,7 +58,7 @@ impl App {
             let gpu = app
                 .gfx
                 .as_ref()
-                .and_then(Gfx::read_mask)
+                .and_then(|g| g.read_mask())
                 .unwrap_or_default();
             assert!(gpu.len() >= app.mesh().vertex_count());
             assert!(
@@ -443,7 +443,7 @@ impl App {
         let sym = crate::symmetry::Symmetry { center, y: true, radial: Some((crate::symmetry::Axis::Z, 6)), ..Default::default() };
         let start = center + Vec3::new(0.55, 0.2, 0.81).normalize();
         let check_gpu = |app: &App| {
-            let gpu = app.gfx.as_ref().and_then(Gfx::read_positions).unwrap_or_default();
+            let gpu = app.gfx.as_ref().and_then(|g| g.read_positions()).unwrap_or_default();
             let error = gpu.iter().zip(&app.mesh().positions).map(|(a, b)| a.distance(*b)).fold(0.0f32, f32::max);
             assert!(gpu.len() == app.mesh().vertex_count() && error < 1e-5, "{kind:?} CPU/GPU error {error}");
         };
@@ -694,7 +694,7 @@ impl App {
             (7, 0) => self.workspace.polyframe = true,
             (_, 20) => {
                 if step == 3 {
-                    check(t, "the Grab runs on the GPU".into(), self.gfx.as_ref().is_some_and(Gfx::gpu_grab_active));
+                    check(t, "the Grab runs on the GPU".into(), self.gfx.as_ref().is_some_and(|g| g.gpu_grab_active()));
                 }
                 if let Some(g) = self.gfx.as_mut() {
                     g.culling = true;
@@ -702,7 +702,7 @@ impl App {
                 self.request_snapshot();
             }
             (_, 22) => {
-                let counts = self.gfx.as_ref().and_then(Gfx::read_cull_counts);
+                let counts = self.gfx.as_ref().and_then(|g| g.read_cull_counts());
                 let Some(image) = self.gfx.as_mut().and_then(|g| g.snapshot_image.take()) else {
                     log::warn!("selftest-cull: this surface cannot be read back; skipped");
                     return true;
@@ -827,7 +827,7 @@ impl App {
                 self.request_snapshot();
             }
             (_, 22) => {
-                let counts = self.gfx.as_ref().and_then(Gfx::read_cull_counts);
+                let counts = self.gfx.as_ref().and_then(|g| g.read_cull_counts());
                 let Some(image) = self.gfx.as_mut().and_then(|g| g.snapshot_image.take()) else {
                     log::warn!("selftest-splat: this surface cannot be read back; skipped");
                     return true;

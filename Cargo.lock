@@ -1521,8 +1521,10 @@ dependencies = [
  "image",
  "log",
  "percent-encoding",
+ "pollster 1.0.1",
  "rayon",
  "ufbx",
+ "wgpu",
 ]
 
 [[package]]

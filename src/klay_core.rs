@@ -53,6 +53,9 @@ pub mod stl;
 pub mod subtool_ops;
 pub mod repair;
 pub mod mesh;
+/// The sculpt mesh renderer on a host's wgpu device (feature `render`).
+#[cfg(feature = "render")]
+pub mod mesh_render;
 pub mod multires;
 pub mod polygroup;
 pub mod primitive;

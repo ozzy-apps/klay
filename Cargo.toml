@@ -12,7 +12,7 @@ members = ["crates/klay-core"]
 
 [dependencies]
 # The sculpting engine (src/klay_core.rs): shared with Inca's Sculpt mode.
-klay-core = { path = "crates/klay-core" }
+klay-core = { path = "crates/klay-core", features = ["render"] }
 egui = { version = "0.37", features = ["default_fonts"] }
 egui-wgpu = { version = "0.37", features = ["winit", "x11", "wayland"] }
 egui-winit = "0.37"
@@ -36,7 +36,7 @@ inca-klay-bridge = { path = "crates/klay-bridge" }
 strata-bridge = { path = "crates/strata-bridge", optional = true }
 
 [dev-dependencies]
-klay-core = { path = "crates/klay-core", features = ["test-support"] }
+klay-core = { path = "crates/klay-core", features = ["render", "test-support"] }
 
 [features]
 # The direct Klay -> Strata bridge (3D Print > Strata). Off by default: release packages

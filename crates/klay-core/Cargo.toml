@@ -23,7 +23,16 @@ percent-encoding = "2.3"
 rayon = "1.12"
 bytemuck = { version = "1.25", features = ["derive"] }
 log = "0.4"
+# The mesh renderer (feature `render`).
+wgpu = { version = "30.0", optional = true }
+pollster = { version = "1.0", optional = true }
 
 [features]
+# klay_core::mesh_render: the sculpt mesh renderer, drawing on the host's wgpu device.
+render = ["dep:wgpu", "dep:pollster"]
 # Helpers that Klay's own tests use (OBJ dumps, glTF chunk readers, the MatCap test lock).
 test-support = []
+
+[[example]]
+name = "offscreen_render"
+required-features = ["render"]
