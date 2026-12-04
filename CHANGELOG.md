@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Repair Mesh** (Mesh › Geometry, and in 3D Print › Check when the model is not watertight): makes the active subtool one closed, manifold, outward-facing surface and keeps its polygons. It welds open seams (border points within 1/100,000 of the model's size), drops flat and repeated triangles (a face two solids share goes from both, joining them), splits edges of three or more triangles into pairs round the edge and points where pieces only touch, winds each piece one way, drops stray triangles, caps the holes left (one new polygroup) and turns closed pieces outward. The notice says what it fixed; one undo step; can go on a shelf. Quads are kept where both halves are.
+
 ## 0.51.0 — 2026-11-15
 
 - **Inca bridge** (Document › Inca), on in every build: a two-way, GoZ-style link with the Inca 3D studio. Inca's **Send to Klay** starts Klay if needed and hands over its meshes; each becomes a SubTool with its quads and n-gons (kept as the original polygons for the way back), corner UVs and groups as polygroups, placed where it is in Inca. Sending the same object again updates its SubTool: when the polygons are the same only the cage moves and the subdivision levels and their sculpting stay on it; new polygons rebuild the SubTool. Each update is one undo step. In Klay, **Send to Inca** makes new Inca objects and **Update in Inca** goes into the linked ones, at the **base level** (Inca's polygons, so UVs, materials and modifiers stay in Inca) or the **shown level** (as quads, which Inca adds as a dense object or puts in place of the mesh). Inca's **Get from Klay** asks Klay for the linked SubTools. Links last for the session.

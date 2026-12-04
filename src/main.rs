@@ -52,6 +52,7 @@ mod pressure;
 mod print;
 mod stl;
 mod subtool_ops;
+mod repair;
 mod native_tests;
 mod mesh;
 mod multires;
@@ -315,6 +316,8 @@ enum GeoOp {
     /// Geometry › Del Hidden, Close Holes; Deformation › Mirror And Weld.
     DelHidden,
     CloseHoles,
+    /// Geometry › Repair Mesh.
+    RepairMesh,
     /// Geometry › Panel Loops.
     PanelLoops,
     MirrorCopy,
@@ -1420,6 +1423,21 @@ impl App {
             return;
         };
         self.replace_topology(what, mesh);
+    }
+
+    /// Geometry › Repair Mesh on the active subtool, as one undo step, saying what it fixed.
+    fn repair_mesh(&mut self) {
+        if self.busy() || !self.topology_allowed("Repair Mesh") {
+            return;
+        }
+        let before = self.doc.mesh().triangle_count();
+        let Some((mesh, report)) = repair::repaired(self.doc.mesh()) else {
+            self.workspace.notify("Repair Mesh: already closed and manifold · nothing to fix".to_string());
+            return;
+        };
+        let after = mesh.triangle_count();
+        self.replace_topology("Repair Mesh", mesh);
+        self.workspace.notify(format!("Repair Mesh: {} · {} → {} triangles", report.summary(), fmt_count(before), fmt_count(after)));
     }
 
     /// Whether the active subtool's topology may change now (no subdivision levels, no
@@ -5651,6 +5669,7 @@ impl App {
                 if m.hidden.is_empty() { None } else { subtool_ops::part(m, |t| m.visible(t)) }
             }),
             Some(GeoOp::CloseHoles) => self.topology_op("Close Holes", subtool_ops::holes_closed),
+            Some(GeoOp::RepairMesh) => self.repair_mesh(),
             Some(GeoOp::PanelLoops) => {
                 let s = self.workspace.panel;
                 self.topology_op("Panel Loops", |m| panel::panels(m, &s));
@@ -10784,7 +10803,7 @@ impl App {
         if actions.tpose_subt {
             self.tpose_to_subtools();
         }
-        for (on, op) in [(actions.del_hidden, GeoOp::DelHidden), (actions.close_holes, GeoOp::CloseHoles), (actions.mirror_copy, GeoOp::MirrorCopy), (actions.mirror_weld, GeoOp::MirrorWeld), (actions.panel_loops, GeoOp::PanelLoops), (actions.zremesh, GeoOp::ZRemesh), (actions.project_all, GeoOp::ProjectAll)] {
+        for (on, op) in [(actions.del_hidden, GeoOp::DelHidden), (actions.close_holes, GeoOp::CloseHoles), (actions.repair_mesh, GeoOp::RepairMesh), (actions.mirror_copy, GeoOp::MirrorCopy), (actions.mirror_weld, GeoOp::MirrorWeld), (actions.panel_loops, GeoOp::PanelLoops), (actions.zremesh, GeoOp::ZRemesh), (actions.project_all, GeoOp::ProjectAll)] {
             if on {
                 self.pending_geo = Some(op);
             }
@@ -11379,7 +11398,13 @@ impl ApplicationHandler for App {
             self.demo_stamp_stroke(&spec);
         }
         if let Some(path) = self.open_on_start.take() {
-            self.open_project(&path);
+            // `--open` takes a project, or a model to import (OBJ, STL, glTF, FBX, GoZ).
+            let ext = Path::new(&path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if model_import::EXTENSIONS.contains(&ext.as_str()) {
+                self.import_mesh(Path::new(&path));
+            } else {
+                self.open_project(&path);
+            }
         } else if !self.automated && self.workspace.layout.start_from_stored {
             // Preferences › Config: the stored startup document, opened as a new, unsaved
             // project (Save asks for a path of its own).
@@ -11402,6 +11427,10 @@ impl ApplicationHandler for App {
             self.camera.distance *= k;
         }
         if std::mem::take(&mut self.print_check_on_start) {
+            // With `--repair`, check what the repair made.
+            if self.pending_geo == Some(GeoOp::RepairMesh) {
+                self.run_pending_geo();
+            }
             self.print_check();
         }
         self.bake_at_start();
@@ -12272,6 +12301,10 @@ fn main() {
     app.turntable_on_start = flag("--turntable").cloned();
     if let Some(n) = flag("--turntable-frames").and_then(|v| v.parse().ok()) {
         app.workspace.turntable_frames = n;
+    }
+    // `--repair`: Geometry › Repair Mesh at startup (snapshots of it).
+    if args.iter().any(|a| a == "--repair") {
+        app.pending_geo = Some(GeoOp::RepairMesh);
     }
     // `--panel-loops`: Panel Loops with the default settings at startup.
     if args.iter().any(|a| a == "--panel-loops") {
@@ -14095,6 +14128,36 @@ mod subtool_tests {
         assert!(app.doc.divide());
         let n = app.history.names().0.len();
         app.topology_op("Close Holes", subtool_ops::holes_closed);
+        assert_eq!(app.history.names().0.len(), n);
+    }
+
+    #[test]
+    fn repair_mesh_closes_a_cut_as_one_undo_step() {
+        let mut app = App::new(12, false, usize::MAX);
+        let tris = app.doc.mesh().triangle_count();
+        // Already closed: nothing to do, no history.
+        app.pending_geo = Some(GeoOp::RepairMesh);
+        app.run_pending_geo();
+        assert!(app.history.names().0.is_empty());
+        // Cut the top off, then repair: closed again, one step, undoes back.
+        let mesh = app.doc.mesh();
+        let hidden: Vec<u8> = (0..mesh.triangle_count()).map(|t| {
+            let i = 3 * t;
+            (mesh.indices[i..i + 3].iter().map(|&v| mesh.positions[v as usize].y).sum::<f32>() > 0.0) as u8
+        }).collect();
+        app.doc.set_hidden(0, hidden);
+        app.topology_op("Del Hidden", |m| subtool_ops::part(m, |t| m.visible(t)));
+        assert!(!print::check(&app.doc.mesh().indices).watertight());
+        app.pending_geo = Some(GeoOp::RepairMesh);
+        app.run_pending_geo();
+        assert!(print::check(&app.doc.mesh().indices).watertight());
+        assert_eq!(app.history.names().0, ["Del Hidden", "Repair Mesh"]);
+        app.history_jump(-2);
+        assert_eq!(app.doc.mesh().triangle_count(), tris);
+        // Refused with subdivision levels.
+        assert!(app.doc.divide());
+        let n = app.history.names().0.len();
+        app.repair_mesh();
         assert_eq!(app.history.names().0.len(), n);
     }
 

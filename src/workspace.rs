@@ -971,6 +971,8 @@ pub struct Actions {
     /// Geometry › Del Hidden, Close Holes; Deformation › Mirror And Weld.
     pub del_hidden: bool,
     pub close_holes: bool,
+    /// Geometry › Repair Mesh.
+    pub repair_mesh: bool,
     pub mirror_copy: bool,
     pub mirror_weld: bool,
     pub fill_color: bool,
@@ -3192,16 +3194,14 @@ impl Workspace {
                 note(ui, "The model changed since this check.");
             }
             let top = m.levels.len().saturating_sub(1);
-            if c.open_edges > 0 {
+            if !c.watertight() {
                 ui.add_enabled_ui(top == 0, |ui| {
-                    a.close_holes |= ui
-                        .add_sized([ui.available_width(), CONTROL_H], egui::Button::new("Close Holes").truncate())
-                        .on_hover_text("Cap every hole of the active subtool (Mesh › Geometry › Close Holes)")
+                    a.repair_mesh |= ui
+                        .add_sized([ui.available_width(), CONTROL_H], egui::Button::new("Repair Mesh").truncate())
+                        .on_hover_text("Weld open seams, split non-manifold edges, turn flipped polygons and cap the holes of the active subtool (Mesh › Geometry › Repair Mesh)")
                         .on_disabled_hover_text("Needs a subtool without subdivision levels (Mesh › Del Higher)")
                         .clicked();
                 });
-            }
-            if c.non_manifold > 0 || c.flipped > 0 || c.open_edges > 0 {
                 ui.add_enabled_ui(m.wedge_refusal.is_none(), |ui| {
                     let r = ui
                         .add_sized([ui.available_width(), CONTROL_H], egui::Button::new("Remesh").truncate())
@@ -3218,7 +3218,7 @@ impl Workspace {
                         }
                     }
                 });
-                note(ui, "Close Holes caps holes; Remesh rebuilds a closed surface and also fixes non-manifold and flipped parts. Both act on the active subtool.");
+                note(ui, "Repair Mesh keeps the polygons and fixes them; Remesh rebuilds an even, closed surface and also gets rid of self-intersections. Both act on the active subtool.");
             }
             if c.shells > 1 {
                 note(ui, "Several shells: most slicers join overlapping shells; Remesh or SubTool › Merge Down + Remesh makes one.");
@@ -4604,6 +4604,11 @@ impl Workspace {
                                     a.close_holes = true;
                                 }
                             });
+                            a.repair_mesh |= ui
+                                .add_sized([ui.available_width(), CONTROL_H], egui::Button::new("Repair Mesh").truncate())
+                                .on_hover_text("Make the subtool one closed, manifold surface: weld open seams, split edges of three or more polygons, turn flipped polygons and cap the holes")
+                                .shelf(ui, "cmd:repair-mesh")
+                                .clicked();
                         })
                         .response
                         .on_disabled_hover_text("Needs a subtool without subdivision levels");

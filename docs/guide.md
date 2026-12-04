@@ -253,6 +253,14 @@ Local/Transp/Ghost toggles remain marked **Not connected**.
   open border with a fan (each cap a new polygroup). Both need a subtool without subdivision
   levels and without layers, and are one undo step each. See [Mirroring and naming SubTools](#mirroring-and-naming-subtools)
   for **Deformation › Mirror And Weld**.
+- **Mesh › Geometry › Repair Mesh** makes the subtool one closed, manifold surface while
+  keeping its polygons: points on open borders within a hair of each other (1/100,000 of the
+  model's size) are welded, flat and repeated triangles go (a face two solids share goes from
+  both, joining them), edges of three or more triangles are split into pairs round the edge
+  and points where pieces only touch come apart, each piece is wound one way, stray triangles
+  go, the holes left are capped (all caps in one new polygroup) and closed pieces are turned
+  outward. The notice says what it fixed. Self-intersections stay (Remesh rebuilds those).
+  Same limits as Close Holes; UVs, masks and creases are not kept.
 - **Light** palette: drag on the sphere to place the key light (it turns with the view, as in
   ZBrush), **Intensity** and **Ambient**. It lights the four clays; MatCaps carry their own
   light.
@@ -1050,7 +1058,7 @@ colours are kept with the workspace layout (Workspace › Reset leaves them alon
 - **Check Mesh**: what a slicer wants is one closed, manifold surface. The check counts
   triangles, shells, holes (and their open edges), non-manifold edges (three or more
   triangles on one edge) and flipped edges (neighbours wound against each other), for all
-  visible subtools and each one. When something is wrong, **Close Holes** and **Remesh** (the
+  visible subtools and each one. When something is wrong, **Repair Mesh** and **Remesh** (the
   Mesh palette's tools, on the active subtool) are right there; Subtract / Intersect
   subtools are written as they are, so Make Boolean Mesh carves them first. The result says
   when the model changed since.

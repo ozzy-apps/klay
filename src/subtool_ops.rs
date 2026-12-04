@@ -139,25 +139,8 @@ pub fn extracted(mesh: &SculptMesh, thickness: f32) -> Option<SculptMesh> {
 /// Geometry › Close Holes: every open border loop gets a cap, a fan of triangles around a
 /// vertex at the loop's middle, in a new polygroup of its own. `None` when there is no hole.
 pub fn holes_closed(mesh: &SculptMesh) -> Option<SculptMesh> {
-    use std::collections::HashMap;
-    let mut count: HashMap<(u32, u32), u32> = HashMap::new();
-    for t in mesh.indices.chunks(3) {
-        for k in 0..3 {
-            let (a, b) = (t[k], t[(k + 1) % 3]);
-            *count.entry((a.min(b), a.max(b))).or_insert(0) += 1;
-        }
-    }
-    // Border edges in their triangle's direction: a → b.
-    let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
-    for t in mesh.indices.chunks(3) {
-        for k in 0..3 {
-            let (a, b) = (t[k], t[(k + 1) % 3]);
-            if count[&(a.min(b), a.max(b))] == 1 {
-                next.entry(a).or_default().push(b);
-            }
-        }
-    }
-    if next.is_empty() {
+    let loops = border_loops(&mesh.indices, mesh.vertex_count());
+    if loops.is_empty() {
         return None;
     }
     let mut positions = mesh.positions.clone();
@@ -165,6 +148,52 @@ pub fn holes_closed(mesh: &SculptMesh) -> Option<SculptMesh> {
     let mut indices = mesh.indices.clone();
     let mut groups: Vec<u16> = (0..mesh.triangle_count() as u32).map(|t| mesh.group(t)).collect();
     let mut group = groups.iter().copied().max().unwrap_or(0);
+    for lp in loops {
+        if lp.len() < 3 {
+            continue;
+        }
+        let centre = positions.len() as u32;
+        positions.push(lp.iter().map(|&v| mesh.positions[v as usize]).sum::<Vec3>() / lp.len() as f32);
+        if !colors.is_empty() {
+            let sum = lp.iter().fold([0u32; 4], |acc, &v| {
+                let c = mesh.colors[v as usize];
+                [acc[0] + c[0] as u32, acc[1] + c[1] as u32, acc[2] + c[2] as u32, acc[3] + c[3] as u32]
+            });
+            colors.push(sum.map(|x| (x / lp.len() as u32) as u8));
+        }
+        group = group.saturating_add(1);
+        for k in 0..lp.len() {
+            let (a, b) = (lp[k], lp[(k + 1) % lp.len()]);
+            // The border runs a → b in its triangle; the cap meets it as b → a.
+            indices.extend_from_slice(&[b, a, centre]);
+            groups.push(group);
+        }
+    }
+    (indices.len() > mesh.indices.len()).then(|| SculptMesh::from_raw_painted(positions, indices, groups, colors))
+}
+
+/// The open borders of a triangle mesh (edges with one triangle) as loops of vertices, each
+/// in its triangles' direction: the triangle along `lp[k]` → `lp[k + 1]` runs it that way, so
+/// a cap meets it as `lp[k + 1]` → `lp[k]`.
+pub fn border_loops(indices: &[u32], vertex_count: usize) -> Vec<Vec<u32>> {
+    use std::collections::HashMap;
+    let mut count: HashMap<(u32, u32), u32> = HashMap::new();
+    for t in indices.chunks(3) {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            *count.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
+    // Border edges in their triangle's direction: a → b.
+    let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
+    for t in indices.chunks(3) {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            if count[&(a.min(b), a.max(b))] == 1 {
+                next.entry(a).or_default().push(b);
+            }
+        }
+    }
     let mut starts: Vec<u32> = next.keys().copied().collect();
     starts.sort_unstable();
     let mut loops: Vec<Vec<u32>> = Vec::new();
@@ -189,7 +218,7 @@ pub fn holes_closed(mesh: &SculptMesh) -> Option<SculptMesh> {
                 lp.push(at);
                 let Some(n) = next.get_mut(&at).and_then(|v| v.pop()) else { break };
                 at = n;
-                if lp.len() > mesh.vertex_count() {
+                if lp.len() > vertex_count {
                     break;
                 }
             }
@@ -198,28 +227,7 @@ pub fn holes_closed(mesh: &SculptMesh) -> Option<SculptMesh> {
             }
         }
     }
-    for lp in loops {
-        if lp.len() < 3 {
-            continue;
-        }
-        let centre = positions.len() as u32;
-        positions.push(lp.iter().map(|&v| mesh.positions[v as usize]).sum::<Vec3>() / lp.len() as f32);
-        if !colors.is_empty() {
-            let sum = lp.iter().fold([0u32; 4], |acc, &v| {
-                let c = mesh.colors[v as usize];
-                [acc[0] + c[0] as u32, acc[1] + c[1] as u32, acc[2] + c[2] as u32, acc[3] + c[3] as u32]
-            });
-            colors.push(sum.map(|x| (x / lp.len() as u32) as u8));
-        }
-        group = group.saturating_add(1);
-        for k in 0..lp.len() {
-            let (a, b) = (lp[k], lp[(k + 1) % lp.len()]);
-            // The border runs a → b in its triangle; the cap meets it as b → a.
-            indices.extend_from_slice(&[b, a, centre]);
-            groups.push(group);
-        }
-    }
-    (indices.len() > mesh.indices.len()).then(|| SculptMesh::from_raw_painted(positions, indices, groups, colors))
+    loops
 }
 
 /// Reflect a copy of the shown mesh. Swapping its last two corners fixes winding
