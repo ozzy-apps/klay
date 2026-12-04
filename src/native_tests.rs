@@ -25,7 +25,7 @@ impl App {
         let kind = tools[t.index];
         let frame = t.frame;
         t.frame += 1;
-        let centre = self.project((self.doc.bounds().min + self.doc.bounds().max) * 0.5);
+        let centre = self.project((self.session.doc.bounds().min + self.session.doc.bounds().max) * 0.5);
         let (start, end) = if kind == BrushKind::ClipLine {
             (
                 centre + Vec2::new(self.viewport().x * 0.12, -self.viewport().y * 0.4),
@@ -70,9 +70,9 @@ impl App {
             20 => {
                 t.before_positions = self.mesh().positions.clone();
                 t.before_mask = self.mesh().mask.clone();
-                self.workspace.select_brush(&mut self.brush, kind);
-                self.brush.strength = 1.0;
-                self.brush.radius = 0.35;
+                self.workspace.select_brush(&mut self.session.brush, kind);
+                self.session.brush.strength = 1.0;
+                self.session.brush.radius = 0.35;
                 self.on_key(KeyCode::KeyQ);
                 self.cursor_moved(start, false);
                 self.left_press(false, false);
@@ -111,7 +111,7 @@ impl App {
                     );
                 }
                 check_gpu(self);
-                self.history.undo(&mut self.doc);
+                self.session.history.undo(&mut self.session.doc);
                 self.show_active_level();
             }
             40 => {
@@ -128,7 +128,7 @@ impl App {
                     "{kind:?} undo mask"
                 );
                 check_gpu(self);
-                self.history.redo(&mut self.doc);
+                self.session.history.redo(&mut self.session.doc);
                 self.show_active_level();
             }
             46 => {
@@ -145,7 +145,7 @@ impl App {
                     "{kind:?} redo mask"
                 );
                 check_gpu(self);
-                self.history.undo(&mut self.doc);
+                self.session.history.undo(&mut self.session.doc);
                 self.show_active_level();
                 log::info!(
                     "selftest-surface: {} input, GPU, undo and redo (ok)",
@@ -196,7 +196,7 @@ impl App {
             self.hover = None;
             // Points on the sphere facing the camera, a little off centre (Chrome's horizon
             // runs through the centre) and toward each corner of its MatCap.
-            let bounds = self.doc.bounds();
+            let bounds = self.session.doc.bounds();
             let (c, r) = ((bounds.min + bounds.max) * 0.5, (bounds.max.x - bounds.min.x) * 0.5);
             let (f, right, up, eye) = (self.camera.forward(), self.camera.right(), self.camera.up(), self.camera.eye());
             t.probes = [(0.1, 0.25), (-0.5, 0.5), (0.55, -0.35), (-0.3, -0.6), (0.45, 0.4)]
@@ -258,9 +258,9 @@ impl App {
                 check(t, format!("all {count} materials look different"), distinct);
                 // Polypaint under a MatCap: a red stroke over the first probe.
                 self.workspace.material = crate::matcap::FIRST + 6;
-                self.workspace.select_brush(&mut self.brush, BrushKind::Paint);
-                self.brush.color = [230, 20, 20];
-                self.brush.radius = 0.5;
+                self.workspace.select_brush(&mut self.session.brush, BrushKind::Paint);
+                self.session.brush.color = [230, 20, 20];
+                self.session.brush.radius = 0.5;
                 self.on_key(KeyCode::KeyQ);
                 self.cursor_moved(probe, false);
                 self.left_press(false, false);
@@ -290,7 +290,7 @@ impl App {
                     format!("red polypaint tints MatCap Toy Plastic: {plain:?} -> {painted:?}"),
                     painted[0] as i32 > plain[0] as i32 + 60 && (painted[2] as i32) < plain[2] as i32 - 60,
                 );
-                self.history.undo(&mut self.doc);
+                self.session.history.undo(&mut self.session.doc);
                 self.show_active_level();
                 self.workspace.material = 0;
                 assert!(t.ok, "material self-test failed");
@@ -462,9 +462,9 @@ impl App {
                 assert!(actual.center.abs_diff_eq(center, 1e-5));
                 assert_eq!(actual.label(), sym.label());
                 t.original = self.mesh().positions.clone();
-                self.workspace.select_brush(&mut self.brush, kind);
-                self.brush.radius = 0.2;
-                self.brush.strength = 0.8;
+                self.workspace.select_brush(&mut self.session.brush, kind);
+                self.session.brush.radius = 0.2;
+                self.session.brush.strength = 0.8;
                 self.on_key(KeyCode::KeyQ);
                 let p = self.project(start);
                 self.cursor_moved(p, false);
@@ -485,19 +485,19 @@ impl App {
                 let least = (0..images.len()).map(|k| moved(images.map_point(k, start))).fold(f32::INFINITY, f32::min);
                 assert!(least > 1e-4, "{kind:?}: every one of the {} copies moves (least {least})", images.len());
                 check_gpu(self);
-                self.history.undo(&mut self.doc);
+                self.session.history.undo(&mut self.session.doc);
                 self.show_active_level();
             }
             40 => {
                 assert!(self.mesh().positions == t.original, "{kind:?} undo");
                 check_gpu(self);
-                self.history.redo(&mut self.doc);
+                self.session.history.redo(&mut self.session.doc);
                 self.show_active_level();
             }
             46 => {
                 assert!(self.mesh().positions.iter().zip(&t.edited).all(|(a, b)| a.distance(*b) < 1e-6), "{kind:?} redo");
                 check_gpu(self);
-                self.history.undo(&mut self.doc);
+                self.session.history.undo(&mut self.session.doc);
                 self.show_active_level();
                 log::info!("selftest-symmetry: {} with off-center Y and Radial Z 6 ({} copies): canvas, GPU, undo and redo (ok)", kind.name(), sym.images().len());
                 t.index += 1;
@@ -542,7 +542,7 @@ impl App {
             18 => {
                 t.ok = true;
                 self.workspace.wireframe = false;
-                let b = self.doc.bounds();
+                let b = self.session.doc.bounds();
                 let (c, r) = ((b.min + b.max) * 0.5, (b.max - b.min).x * 0.5);
                 let f = self.camera.forward();
                 let (right, up) = (self.camera.right(), self.camera.up());
@@ -550,7 +550,7 @@ impl App {
                 let (p, i) = cube_sphere(24, r * 0.4);
                 let bite = SculptMesh::from_raw(p.into_iter().map(|q| q + front).collect(), i);
                 self.insert_after_active(vec![("Bite".into(), bite)]);
-                self.subtools[self.active_tool + 1].boolean = boolean::BoolOp::Subtract;
+                self.session.subtools[self.session.active_tool + 1].boolean = boolean::BoolOp::Subtract;
                 // Probes in the bite (away from its rim) and on the model around it.
                 t.probes = [(0.0, 0.0), (0.1, 0.06), (-0.08, -0.1), (0.15, -0.05), (0.75, 0.0), (-0.7, 0.3), (0.1, -0.78)]
                     .iter()
@@ -582,7 +582,7 @@ impl App {
                 let start = Instant::now();
                 self.make_boolean_mesh();
                 log::info!("selftest-boolean: {}", self.status);
-                check(t, format!("Make Boolean Mesh in {:.0} ms", start.elapsed().as_secs_f32() * 1000.0), self.subtools.last().is_some_and(|s| s.name.starts_with("Boolean")));
+                check(t, format!("Make Boolean Mesh in {:.0} ms", start.elapsed().as_secs_f32() * 1000.0), self.session.subtools.last().is_some_and(|s| s.name.starts_with("Boolean")));
                 self.hover = None;
             }
             36 => capture(self, &t.probes.clone()),
@@ -668,9 +668,9 @@ impl App {
             (2, 0) => self.camera.distance *= 10.0,
             (3, 0) => {
                 self.home_camera();
-                self.workspace.select_brush(&mut self.brush, BrushKind::Grab);
-                self.brush.radius = 0.35;
-                self.brush.strength = 1.0;
+                self.workspace.select_brush(&mut self.session.brush, BrushKind::Grab);
+                self.session.brush.radius = 0.35;
+                self.session.brush.strength = 1.0;
                 let p = self.project(start);
                 self.cursor_moved(p, false);
                 self.left_press(false, false);
@@ -683,7 +683,7 @@ impl App {
             (4, 0) => self.left_release(),
             (5, 0) => self.deform(Deform::OffsetX, -50.0),
             (6, 0) => {
-                let mesh = self.doc.mesh();
+                let mesh = self.session.doc.mesh();
                 let mid = (mesh.bounds().min.x + mesh.bounds().max.x) * 0.5;
                 let hidden: Vec<u8> = (0..mesh.triangle_count())
                     .map(|t| (mesh.positions[mesh.indices[3 * t] as usize].x > mid) as u8)
@@ -793,7 +793,7 @@ impl App {
             (2, 0) => {
                 self.camera.distance /= 4.0;
                 self.camera.yaw += 0.6;
-                let mesh = self.doc.mesh_mut();
+                let mesh = self.session.doc.mesh_mut();
                 let colors: Vec<[u8; 4]> =
                     mesh.positions.iter().map(|p| if p.y < 0.0 { [180, 40, 30, 255] } else { [0, 0, 0, 0] }).collect();
                 mesh.colors = colors;
@@ -808,9 +808,9 @@ impl App {
             (4, 0) => {
                 self.mask_op(MaskOp::Clear);
                 self.home_camera();
-                self.workspace.select_brush(&mut self.brush, BrushKind::Grab);
-                self.brush.radius = 0.35;
-                self.brush.strength = 1.0;
+                self.workspace.select_brush(&mut self.session.brush, BrushKind::Grab);
+                self.session.brush.radius = 0.35;
+                self.session.brush.strength = 1.0;
                 let p = self.project(start);
                 self.cursor_moved(p, false);
                 self.left_press(false, false);

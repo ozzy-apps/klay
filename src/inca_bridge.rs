@@ -357,7 +357,7 @@ fn package(document_id: String, sources: Vec<Source>) -> Result<Package, String>
 impl crate::App {
     /// The subtools the Inca section acts on: the active one, or every visible one.
     pub(crate) fn inca_ids(&self) -> Vec<u64> {
-        self.subtools.iter().enumerate().filter(|(i, t)| *i == self.active_tool || (self.workspace.inca_visible && t.visible)).map(|(_, t)| t.id).collect()
+        self.session.subtools.iter().enumerate().filter(|(i, t)| *i == self.session.active_tool || (self.workspace.inca_visible && t.visible)).map(|(_, t)| t.id).collect()
     }
 
     /// Send to Inca (`update` false: as new objects) or Update in Inca.
@@ -381,7 +381,7 @@ impl crate::App {
         }
         let mut out = Vec::new();
         for (&id, &level) in request.ids.iter().zip(&request.levels) {
-            let (i, tool) = self.subtools.iter().enumerate().find(|(_, t)| t.id == id).ok_or("A subtool changed before it was sent")?;
+            let (i, tool) = self.session.subtools.iter().enumerate().find(|(_, t)| t.id == id).ok_or("A subtool changed before it was sent")?;
             let mut link = match (request.update, self.inca.links.get(&id)) {
                 (true, Some(l)) => l.clone(),
                 (true, None) => return Err(format!("{} is not linked to Inca", tool.name)),
@@ -394,8 +394,8 @@ impl crate::App {
             }
             link.revision += 1;
             let inverse = link.transform.inverse();
-            let geometry = if i == self.active_tool {
-                let (m, l, n, b) = level_mesh(&self.doc, level, inverse);
+            let geometry = if i == self.session.active_tool {
+                let (m, l, n, b) = level_mesh(&self.session.doc, level, inverse);
                 if m.positions.len() > wire::MAX_VERTICES {
                     return Err(format!("{}: choose a lower shown level (bridge limit {} vertices)", tool.name, wire::MAX_VERTICES));
                 }
@@ -442,7 +442,7 @@ impl crate::App {
                     self.workspace.notify(msg);
                 }
                 Incoming::Pull { links, .. } => {
-                    let ids: Vec<u64> = self.inca.links.iter().filter(|(_, l)| links.is_empty() || links.contains(&l.id)).map(|(&id, _)| id).filter(|id| self.subtools.iter().any(|t| t.id == *id)).collect();
+                    let ids: Vec<u64> = self.inca.links.iter().filter(|(_, l)| links.is_empty() || links.contains(&l.id)).map(|(&id, _)| id).filter(|id| self.session.subtools.iter().any(|t| t.id == *id)).collect();
                     if ids.is_empty() {
                         self.workspace.notify("Inca asked for subtools that are not linked in this session");
                     } else {
@@ -493,40 +493,40 @@ impl crate::App {
     pub(crate) fn apply_inca(&mut self, pkg: &Package, mode: PushMode) -> String {
         let to_klay = Mat4::from_cols_array_2d(&pkg.manifest.space.to(Space::Y_UP_METERS));
         let (mut added, mut moved, mut rebuilt, mut refused) = (Vec::new(), 0, 0, Vec::new());
-        let budget = self.doc.budget;
+        let budget = self.session.doc.budget;
         for (info, mesh) in pkg.objects() {
             let transform = to_klay * Mat4::from_cols_array_2d(&info.transform);
             let link_of = |l: &Link| Link { id: info.link_id.clone(), inca: info.source_id.clone(), transform, revision: l.revision.max(info.revision) };
-            let target = (mode == PushMode::Update).then(|| self.inca.links.iter().find(|(_, l)| l.id == info.link_id).map(|(&id, l)| (id, l.clone()))).flatten().filter(|(id, _)| self.subtools.iter().any(|t| t.id == *id));
+            let target = (mode == PushMode::Update).then(|| self.inca.links.iter().find(|(_, l)| l.id == info.link_id).map(|(&id, l)| (id, l.clone()))).flatten().filter(|(id, _)| self.session.subtools.iter().any(|t| t.id == *id));
             let Some((id, old_link)) = target else {
                 added.push((info.name.clone(), imported(mesh, &info.group_names, transform).into_doc(budget), link_of(&Link { id: String::new(), inca: String::new(), transform, revision: 0 })));
                 continue;
             };
-            let i = self.subtools.iter().position(|t| t.id == id).unwrap();
-            if i != self.active_tool {
+            let i = self.session.subtools.iter().position(|t| t.id == id).unwrap();
+            if i != self.session.active_tool {
                 self.select_subtool(i);
-                if i != self.active_tool {
+                if i != self.session.active_tool {
                     refused.push(format!("{} is busy", info.name));
                     continue;
                 }
             }
-            if !self.doc.layers.list.is_empty() || self.doc.frozen.is_some() || self.doc.zspheres.is_some() {
+            if !self.session.doc.layers.list.is_empty() || self.session.doc.frozen.is_some() || self.session.doc.zspheres.is_some() {
                 refused.push(format!("{}: bake its layers and unfreeze it first", info.name));
                 continue;
             }
-            let base = self.doc.base_mesh();
-            let faces = polygons(base, Some(&self.doc.obj_layout));
+            let base = self.session.doc.base_mesh();
+            let faces = polygons(base, Some(&self.session.doc.obj_layout));
             let (sizes, idx) = topology(base, &faces);
             let map = wire::match_topology(base.vertex_count(), &sizes, &idx, mesh.positions.len(), &mesh.face_sizes, &mesh.indices);
-            let top = self.doc.top();
-            self.doc.sync_to(top);
+            let top = self.session.doc.top();
+            self.session.doc.sync_to(top);
             let next = match map {
-                Some(map) => moved_stack(&self.doc, &faces, mesh, &map, transform, &self.workspace.project).map(|d| (d, true)),
+                Some(map) => moved_stack(&self.session.doc, &faces, mesh, &map, transform, &self.workspace.project).map(|d| (d, true)),
                 None => Ok((imported(mesh, &info.group_names, transform).into_doc(budget), false)),
             };
             match next {
                 Ok((doc, exact)) => {
-                    let old = std::mem::replace(&mut self.doc, doc);
+                    let old = std::mem::replace(&mut self.session.doc, doc);
                     self.replace_levels("Update from Inca", old.pack());
                     if exact {
                         moved += 1;
@@ -548,14 +548,14 @@ impl crate::App {
             for (name, doc, link) in added {
                 let tool = self.parked_subtool(name, true, doc);
                 self.inca.links.insert(tool.id, link);
-                self.subtools.push(tool);
+                self.session.subtools.push(tool);
             }
-            self.doc = doc;
+            self.session.doc = doc;
             let id = self.new_tool_id();
-            self.subtools.push(crate::subtool::SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None, boolean: Default::default(), id, name, visible: true, bounds: self.doc.bounds(), wedge: false, parked: None });
+            self.session.subtools.push(crate::subtool::SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None, boolean: Default::default(), id, name, visible: true, bounds: self.session.doc.bounds(), wedge: false, parked: None });
             self.inca.links.insert(id, link);
-            self.active_tool = self.subtools.len() - 1;
-            self.history = crate::sculpt::History::new(32);
+            self.session.active_tool = self.session.subtools.len() - 1;
+            self.session.history = crate::sculpt::History::new(32);
             if let Some(gfx) = self.gfx.as_mut() {
                 gfx.clear_levels();
             }
@@ -620,13 +620,13 @@ impl crate::App {
     /// Scale (`by`) and raise (`up`) the base level of subtool `id` in Inca's local space,
     /// as one stroke.
     fn inca_echo_edit(&mut self, id: u64, by: f32, up: f32) {
-        let Some(i) = self.subtools.iter().position(|t| t.id == id) else { return };
+        let Some(i) = self.session.subtools.iter().position(|t| t.id == id) else { return };
         self.select_subtool(i);
         let Some(link) = self.inca.links.get(&id).cloned() else { return };
-        let shown = self.doc.active();
-        self.doc.set_active(0);
+        let shown = self.session.doc.active();
+        self.session.doc.set_active(0);
         let (m, inv) = (link.transform, link.transform.inverse());
-        let mesh = self.doc.mesh_mut();
+        let mesh = self.session.doc.mesh_mut();
         let all: Vec<u32> = (0..mesh.chunks.len() as u32).collect();
         let mut stroke = crate::sculpt::Stroke::begin(false, false, false);
         stroke.snapshot_now(mesh, &all);
@@ -635,7 +635,7 @@ impl crate::App {
         }
         mesh.finish_edit(&all);
         self.commit_stroke_named(stroke, 0, "Inca echo");
-        self.doc.set_active(shown);
+        self.session.doc.set_active(shown);
         self.show_active_level();
     }
 
@@ -664,14 +664,14 @@ pub fn echo() -> i32 {
     }
     println!("klay --inca-echo: listening");
     let start = std::time::Instant::now();
-    let first = app.subtools.len();
+    let first = app.session.subtools.len();
     loop {
         app.run_inca();
         let step = app.inca.echo.as_ref().map_or(9, |e| e.step);
         match step {
             0 if app.inca.applied > 0 && !app.inca.busy() => {
                 // What Inca sent are the subtools after the start-up sphere.
-                let got: Vec<(u64, String)> = app.subtools[first..].iter().map(|t| (t.id, t.name.clone())).collect();
+                let got: Vec<(u64, String)> = app.session.subtools[first..].iter().map(|t| (t.id, t.name.clone())).collect();
                 println!("klay --inca-echo: received {}", got.iter().map(|g| g.1.as_str()).collect::<Vec<_>>().join(", "));
                 let mut levels = Vec::new();
                 for (id, name) in &got {
@@ -679,10 +679,10 @@ pub fn echo() -> i32 {
                         app.inca_echo_edit(*id, 1.1, 0.0);
                         levels.push(Level::Base);
                     } else {
-                        let i = app.subtools.iter().position(|t| t.id == *id).unwrap();
+                        let i = app.session.subtools.iter().position(|t| t.id == *id).unwrap();
                         app.select_subtool(i);
                         app.divide();
-                        println!("klay --inca-echo: {name} divided to level {} ({} vertices)", app.doc.active(), app.mesh().vertex_count());
+                        println!("klay --inca-echo: {name} divided to level {} ({} vertices)", app.session.doc.active(), app.mesh().vertex_count());
                         levels.push(Level::Shown);
                     }
                 }
@@ -741,18 +741,18 @@ mod tests {
     #[test]
     fn inca_meshes_become_subtools_and_go_back_with_the_same_polygons() {
         let mut app = app();
-        let n = app.subtools.len();
+        let n = app.session.subtools.len();
         let pkg = inca_package("link-1", 1.0);
         let msg = app.apply_inca(&pkg, PushMode::Update);
         assert_eq!(msg, "From Inca: 2 new subtools");
-        assert_eq!(app.subtools.len(), n + 2);
+        assert_eq!(app.session.subtools.len(), n + 2);
         // The cap is active: one pentagon, five triangles, two polygroups.
-        assert_eq!(app.subtools[app.active_tool].name, "Cap");
-        assert_eq!(app.doc.base_mesh().triangle_count(), 3 + 5);
-        assert_eq!(app.doc.base_mesh().group_count(), 2);
+        assert_eq!(app.session.subtools[app.session.active_tool].name, "Cap");
+        assert_eq!(app.session.doc.base_mesh().triangle_count(), 3 + 5);
+        assert_eq!(app.session.doc.base_mesh().group_count(), 2);
         // Both go back with exactly the polygons Inca sent, over Inca's vertex numbers once
         // renumbered: the topology matches.
-        let ids: Vec<u64> = app.subtools[n..].iter().map(|t| t.id).collect();
+        let ids: Vec<u64> = app.session.subtools[n..].iter().map(|t| t.id).collect();
         let sources = app.prepare_inca(&Request { ids: ids.clone(), levels: vec![Level::Base; 2], update: true }).unwrap();
         let back = package(app.inca.document_id.clone(), sources).unwrap();
         for ((o, m), (sent_o, sent)) in back.objects().zip(pkg.objects()) {
@@ -768,7 +768,7 @@ mod tests {
             assert_eq!(m.uvs.is_some(), sent.uvs.is_some());
         }
         // Placed in Klay by Inca's matrix.
-        let cube = &app.subtools[n];
+        let cube = &app.session.subtools[n];
         assert!((cube.bounds.center().x - 3.0).abs() < 1e-4, "{:?}", cube.bounds);
     }
 
@@ -777,24 +777,24 @@ mod tests {
         let mut app = app();
         app.apply_inca(&inca_package("link-2", 1.0), PushMode::Update);
         // Sculpt the cube at level 2.
-        let cube = app.subtools.iter().position(|t| t.name == "Cube").unwrap();
+        let cube = app.session.subtools.iter().position(|t| t.name == "Cube").unwrap();
         app.select_subtool(cube);
         app.divide();
         app.divide();
-        assert_eq!(app.doc.top(), 2);
-        let tops = app.doc.vertex_counts();
-        let history = app.history.bytes();
+        assert_eq!(app.session.doc.top(), 2);
+        let tops = app.session.doc.vertex_counts();
+        let history = app.session.history.bytes();
         // Inca sends the cube again, twice as large: the stack stays, on the new cage.
         let msg = app.apply_inca(&inca_package("link-2", 2.0), PushMode::Update);
         assert_eq!(msg, "From Inca: 2 updated, levels kept");
         // The cap was updated last, so it is active: back to the cube.
         app.select_subtool(cube);
-        assert!(app.history.bytes() > history, "one undo step on the cube");
-        assert_eq!(app.doc.vertex_counts(), tops);
-        assert_eq!(app.doc.active(), 2);
-        let b = app.doc.base_mesh().bounds();
+        assert!(app.session.history.bytes() > history, "one undo step on the cube");
+        assert_eq!(app.session.doc.vertex_counts(), tops);
+        assert_eq!(app.session.doc.active(), 2);
+        let b = app.session.doc.base_mesh().bounds();
         assert!(((b.max.x - b.min.x) - 2.0).abs() < 1e-4, "{b:?}");
-        assert_eq!(app.doc.uvs().len(), 12, "Inca's UVs on the base");
+        assert_eq!(app.session.doc.uvs().len(), 12, "Inca's UVs on the base");
         // A cube with one face split is new topology: rebuilt, levels gone, undoable.
         let mut pkg = inca_package("link-2", 1.0);
         let m = &mut pkg.meshes[0];
@@ -808,16 +808,16 @@ mod tests {
         one.add(o, mesh).unwrap();
         let msg = app.apply_inca(&one, PushMode::Update);
         assert!(msg.contains("1 rebuilt"), "{msg}");
-        assert_eq!(app.doc.top(), 0);
-        assert_eq!(app.doc.base_mesh().triangle_count(), 12);
-        app.history.undo(&mut app.doc);
-        assert_eq!(app.doc.top(), 2, "undo brings the levels back");
+        assert_eq!(app.session.doc.top(), 0);
+        assert_eq!(app.session.doc.base_mesh().triangle_count(), 12);
+        app.session.history.undo(&mut app.session.doc);
+        assert_eq!(app.session.doc.top(), 2, "undo brings the levels back");
     }
 
     #[test]
     fn send_to_inca_makes_new_links_and_the_shown_level_names_its_cage() {
         let mut app = app();
-        let id = app.subtools[app.active_tool].id;
+        let id = app.session.subtools[app.session.active_tool].id;
         app.divide();
         let sources = app.prepare_inca(&Request { ids: vec![id], levels: vec![Level::Shown], update: false }).unwrap();
         let pkg = package("doc".into(), sources).unwrap();

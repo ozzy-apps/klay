@@ -973,7 +973,7 @@ mod tests {
         assert!(!app.workspace.lightbox_open());
         app.on_key(KeyCode::Comma);
         app.left_press(false, false);
-        assert!(app.stroke.is_none());
+        assert!(app.session.stroke.is_none());
         assert!(app.nav.is_none());
 
         frame(&mut app, vec![]);
@@ -1058,7 +1058,7 @@ mod tests {
         let kind = BrushKind::DamStandard;
         let ws = &mut app.workspace;
         ws.set_lightbox_folder(folder.clone());
-        ws.select_brush(&mut app.brush, kind);
+        ws.select_brush(&mut app.session.brush, kind);
         ws.load_lightbox_pattern(&alpha, false).unwrap();
         ws.load_lightbox_pattern(&texture, true).unwrap();
         ws.assets.turn = crate::sculpt::AlphaTurn::Random;
@@ -1079,12 +1079,12 @@ mod tests {
         let mut pressure = ws.tablet(kind);
         pressure.size = false;
         ws.brush_pressure.insert(kind, pressure);
-        app.brush.paint = true;
-        app.brush.sculpt = true;
-        app.brush.radius = 0.6;
-        app.brush.strength = 0.75;
-        app.brush.focal_shift = 20.0;
-        app.brush.rgb_intensity = 0.42;
+        app.session.brush.paint = true;
+        app.session.brush.sculpt = true;
+        app.session.brush.radius = 0.6;
+        app.session.brush.strength = 0.75;
+        app.session.brush.focal_shift = 20.0;
+        app.session.brush.rgb_intensity = 0.42;
 
         ws.open_save_brush(kind);
         frame(&mut app, vec![]);
@@ -1123,7 +1123,7 @@ mod tests {
         assert_eq!(app.workspace.brush_display_name(kind), "Skin Stamp");
         assert!(!app.workspace.save_brush_open());
         let original = std::fs::read(&path).unwrap();
-        let duplicate = brush_preset::save(&path, &app.workspace.brush_preset(app.brush), false);
+        let duplicate = brush_preset::save(&path, &app.workspace.brush_preset(app.session.brush), false);
         assert_eq!(
             duplicate.unwrap_err().kind(),
             std::io::ErrorKind::AlreadyExists
@@ -1151,8 +1151,8 @@ mod tests {
         let ws = &app.workspace;
         assert!(!ws.lightbox_open());
         assert_eq!(ws.brush_display_name(kind), "Skin Stamp");
-        assert_eq!(app.brush.kind, kind);
-        assert!(app.brush.paint && app.brush.sculpt);
+        assert_eq!(app.session.brush.kind, kind);
+        assert!(app.session.brush.paint && app.session.brush.sculpt);
         assert_eq!(ws.stroke_mode(kind), "DragRect");
         assert_eq!(ws.assets.turn.name(), "Random");
         assert_eq!(ws.assets.wrap, 0.35, "Wrap is saved with the brush");
@@ -1161,12 +1161,12 @@ mod tests {
 
         // The loaded live settings and embedded pixels round-trip byte for byte.
         let round_trip = root.join("round-trip.klaybrush");
-        brush_preset::save(&round_trip, &ws.brush_preset(app.brush), false).unwrap();
+        brush_preset::save(&round_trip, &ws.brush_preset(app.session.brush), false).unwrap();
         assert_eq!(std::fs::read(&round_trip).unwrap(), original);
         std::fs::write(&round_trip, &original[..original.len() - 1]).unwrap();
         assert!(
             app.workspace
-                .load_brush_preset(&round_trip, &mut app.brush)
+                .load_brush_preset(&round_trip, &mut app.session.brush)
                 .is_err()
         );
         assert_eq!(app.workspace.brush_display_name(kind), "Skin Stamp");

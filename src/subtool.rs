@@ -1,6 +1,6 @@
 //! SubTools: one model made of several meshes, ZBrush style.
 //!
-//! Exactly one subtool is active. Its full level stack lives in `App::doc`, with adjacency,
+//! Exactly one subtool is active. Its full level stack lives in `Session::doc`, with adjacency,
 //! stencils, every level's positions and the GPU level cache, and it is the only one that
 //! can be sculpted. Every other subtool is parked, which keeps it light:
 //!
@@ -31,7 +31,7 @@ pub struct SubTool {
     pub visible: bool,
     /// Bounds of what is drawn for it.
     pub bounds: Aabb,
-    /// `None` for the active subtool, whose stack is `App::doc`.
+    /// `None` for the active subtool, whose stack is `Session::doc`.
     pub parked: Option<Box<Parked>>,
     /// Wedge is on (ZBrush: the DynaMesh button): Ctrl + drag on the background re-wedges.
     pub wedge: bool,

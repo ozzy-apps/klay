@@ -38,12 +38,12 @@ impl Reference {
 
 impl App {
     fn reference_current(&self, reference: &Reference, index: usize) -> bool {
-        if index == self.active_tool {
-            self.doc.active() == reference.level
-                && self.history.edits() == reference.edits
-                && reference.generation == Some(self.doc.generation)
+        if index == self.session.active_tool {
+            self.session.doc.active() == reference.level
+                && self.session.history.edits() == reference.edits
+                && reference.generation == Some(self.session.doc.generation)
         } else {
-            self.subtools[index].parked.as_ref().is_some_and(|p| {
+            self.session.subtools[index].parked.as_ref().is_some_and(|p| {
                 p.packed.active() == reference.level && p.history.edits() == reference.edits
             })
         }
@@ -52,18 +52,18 @@ impl App {
     fn usable_reference(&self) -> Option<(&Reference, usize)> {
         let reference = self.retopo_reference.as_ref()?;
         let index = self
-            .subtools
+            .session.subtools
             .iter()
             .position(|tool| tool.id == reference.id)?;
         (self.reference_current(reference, index)
-            && (index == self.active_tool
-                || (!self.workspace.solo && self.subtools[index].visible)))
+            && (index == self.session.active_tool
+                || (!self.workspace.solo && self.session.subtools[index].visible)))
             .then_some((reference, index))
     }
 
     pub(super) fn refresh_retopo_controls(&mut self) {
         if self.retopo_reference.as_ref().is_some_and(|reference| {
-            self.subtools
+            self.session.subtools
                 .iter()
                 .position(|tool| tool.id == reference.id)
                 .is_none_or(|index| !self.reference_current(reference, index))
@@ -72,7 +72,7 @@ impl App {
             self.retopo_cage = None;
         }
         self.workspace.retopo_attached =
-            self.retopo_cage == Some(self.subtools[self.active_tool].id);
+            self.retopo_cage == Some(self.session.subtools[self.session.active_tool].id);
         self.workspace.retopo_ready = self.usable_reference().is_some();
         self.retopo_placing &= self.workspace.retopo_ready;
         self.workspace.retopo_target = self.retopo_reference.as_ref().map(|r| r.id);
@@ -102,11 +102,11 @@ impl App {
     }
 
     fn index_retopo_reference(&mut self, id: u64) {
-        let Some(index) = self.subtools.iter().position(|t| t.id == id && t.visible) else {
+        let Some(index) = self.session.subtools.iter().position(|t| t.id == id && t.visible) else {
             return;
         };
-        let (active, parked) = if index == self.active_tool {
-            if self.doc.zspheres.is_some() {
+        let (active, parked) = if index == self.session.active_tool {
+            if self.session.doc.zspheres.is_some() {
                 self.workspace
                     .notify("Retopology needs a polygon mesh as the reference");
                 return;
@@ -121,7 +121,7 @@ impl App {
                 None,
             )
         } else {
-            let Some(parked) = self.subtools[index].parked.as_ref() else {
+            let Some(parked) = self.session.subtools[index].parked.as_ref() else {
                 return;
             };
             if parked.packed.has_zspheres() {
@@ -134,9 +134,9 @@ impl App {
         let (level, edits, generation) = parked.as_ref().map_or_else(
             || {
                 (
-                    self.doc.active(),
-                    self.history.edits(),
-                    Some(self.doc.generation),
+                    self.session.doc.active(),
+                    self.session.history.edits(),
+                    Some(self.session.doc.generation),
                 )
             },
             |(packed, edits)| (packed.active(), *edits, None),
@@ -233,15 +233,15 @@ impl App {
         let tool = self.parked_subtool(
             "Retopo Quad".into(),
             true,
-            Multires::new(mesh, self.doc.budget),
+            Multires::new(mesh, self.session.doc.budget),
         );
-        self.subtools.push(tool);
-        self.select_subtool(self.subtools.len() - 1);
-        self.retopo_cage = Some(self.subtools[self.active_tool].id);
+        self.session.subtools.push(tool);
+        self.select_subtool(self.session.subtools.len() - 1);
+        self.retopo_cage = Some(self.session.subtools[self.session.active_tool].id);
         self.retopo_placing = false;
         self.workspace.retopo_snap = true;
         self.workspace
-            .select_brush(&mut self.brush, BrushKind::ZModeler);
+            .select_brush(&mut self.session.brush, BrushKind::ZModeler);
         self.workspace.zm_edge = EdgeAction::Extrude;
         self.workspace.mode = Mode::Draw;
         self.update_zmodel_hover();
@@ -252,7 +252,7 @@ impl App {
         let Some((reference, index)) = self.usable_reference() else {
             return;
         };
-        if index == self.active_tool || self.doc.count() != 1 {
+        if index == self.session.active_tool || self.session.doc.count() != 1 {
             return;
         }
         let mesh = self.mesh();
@@ -274,7 +274,7 @@ impl App {
             })
             .collect();
         let changed = positions != mesh.positions;
-        self.retopo_cage = Some(self.subtools[self.active_tool].id);
+        self.retopo_cage = Some(self.session.subtools[self.session.active_tool].id);
         self.workspace.retopo_snap = true;
         if !changed {
             self.workspace
@@ -286,11 +286,11 @@ impl App {
 
     pub(super) fn retopo_live(&self) -> bool {
         self.workspace.retopo_snap
-            && self.retopo_cage == Some(self.subtools[self.active_tool].id)
-            && self.doc.count() == 1
+            && self.retopo_cage == Some(self.session.subtools[self.session.active_tool].id)
+            && self.session.doc.count() == 1
             && self
                 .usable_reference()
-                .is_some_and(|(_, index)| index != self.active_tool)
+                .is_some_and(|(_, index)| index != self.session.active_tool)
     }
 
     /// Preserve the original edge and snap just the extruded points. A move whose
@@ -384,7 +384,7 @@ impl App {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         if !self.retopo_live()
-            || !self.brush.kind.is_zmodeler()
+            || !self.session.brush.kind.is_zmodeler()
             || self.workspace.mode != Mode::Draw
         {
             return;
@@ -431,10 +431,10 @@ mod tests {
         app.camera.pitch = 0.0;
         app.canvas_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
         app.divide();
-        assert_eq!(app.doc.active(), 1);
+        assert_eq!(app.session.doc.active(), 1);
         let high: Vec<_> = app.mesh().positions.iter().map(|&p| p * 1.2).collect();
         app.reshape_shown("Detail", &high);
-        let id = app.subtools[0].id;
+        let id = app.session.subtools[0].id;
         app.retopo_action(Action::Reference(id));
         app.poll_geo(true);
         app.retopo_action(Action::Place);
@@ -443,12 +443,12 @@ mod tests {
         app.left_press(false, false);
         app.left_release();
         assert_eq!(
-            (app.subtools.len(), app.active_tool),
+            (app.session.subtools.len(), app.session.active_tool),
             (2, 1),
             "{}",
             app.status
         );
-        assert_eq!(app.brush.kind, BrushKind::ZModeler);
+        assert_eq!(app.session.brush.kind, BrushKind::ZModeler);
         assert_eq!(app.workspace.zm_edge, EdgeAction::Extrude);
         assert!(app.mesh().positions.iter().all(|p| p.z > 1.1));
         assert_eq!(app.zmodel_view().poly.faces.len(), 1);

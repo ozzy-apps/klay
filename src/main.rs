@@ -25,7 +25,6 @@ use klay_core::gizmo;
 mod inca_bridge;
 use klay_core::insert_mesh;
 use klay_core::jobs;
-use klay_core::sculptris;
 use klay_core::spotlight;
 use klay_core::reference;
 use klay_core::fx;
@@ -691,6 +690,8 @@ enum TransposeDrag {
 }
 
 struct App {
+    /// The document being sculpted, the brush and the stroke in progress (klay-core).
+    session: Session,
     #[cfg(feature = "strata")]
     strata:strata_bridge::State,
     /// Document › Inca: the Inca bridge (links, server, sends).
@@ -700,12 +701,6 @@ struct App {
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
 
-    /// The level stack of the active subtool; its active level is shown and sculpted.
-    doc: Multires,
-    /// Every subtool, the active one included (its stack is `doc`).
-    subtools: Vec<SubTool>,
-    active_tool: usize,
-    next_tool_id: u64,
     /// `--subtools N`: spheres to append once the window exists.
     initial_subtools: usize,
     /// `--selftest-subtools`: frames left before picking and switching subtools through
@@ -775,16 +770,10 @@ struct App {
     quicksaved_at: (u64, u64),
     /// A self-test or scripted run: no QuickSave into the user's folder.
     automated: bool,
-    /// Mesh › Morph Target per subtool id: the level it was stored at and its positions.
-    morph_targets: std::collections::HashMap<u64, (usize, std::sync::Arc<Vec<Vec3>>)>,
     /// `--open PATH`: project to open once the window exists.
     open_on_start: Option<String>,
     pending_doc: Option<DocOp>,
     camera: Camera,
-    brush: Brush,
-    history: History,
-    stroke: Option<Stroke>,
-    stroke_brush: Brush,
     /// Pen pressure from the tablet (X11 or Wayland), read on every pointer event.
     tablet: Option<tablet::Tablet>,
     /// Pressure of the pen moving the pointer, 0..=1; `None` for a mouse (full strength).
@@ -858,16 +847,6 @@ struct App {
     zs_round_before: Option<multires::Packed>,
     /// Bridge: the polygon picked first (its vertices), waiting for the second.
     zm_bridge: Option<Vec<u32>>,
-    /// Sculptris Pro during a stroke: the subtool as it was before (the stroke's undo step
-    /// once the mesh changed), whether it changed, and where the last pass was.
-    sculptris_before: Option<Box<sculptris::Before>>,
-    /// Through the stroke: for each chunk the chunk it was at the start (`None`: rebuilt),
-    /// and for each vertex its number at the start (`u32::MAX`: new).
-    sculptris_track: (Vec<Option<u32>>, Vec<u32>),
-    /// The vertex cap was reached this stroke (told once).
-    sculptris_capped: bool,
-    sculptris_changed: bool,
-    sculptris_at: Vec<Vec3>,
     /// Live Boolean: each subtool's distance volume and the version it was made from.
     bool_volumes: std::collections::HashMap<u64, (u64, wedge::Volume)>,
     /// Live Boolean was refused for too many subtools (told once).
@@ -954,14 +933,6 @@ struct App {
     frame_ms: f32,
     fps: f32,
     stroke_ms: f32,
-    /// A grab or stamp preview waiting for the next frame, at the input event's pressure.
-    stroke_pending: Option<Brush>,
-    /// Screen point (window pixels) the stroke has reached, and the LazyMouse brush point.
-    stroke_from: Vec2,
-    lazy_point: Option<Vec2>,
-    /// DragRect (true) / DragDot (false) stroke in progress: the press point (window
-    /// pixels) and the surface under it.
-    drag_stamp: Option<(bool, Vec2, Option<(Vec3, Vec3)>)>,
     last_dab_count: usize,
     demo: bool,
     /// `--demo-brushes`: stroke with the advanced brushes at start.
@@ -1001,17 +972,7 @@ impl App {
             gfx: None,
             egui_ctx: egui::Context::default(),
             egui_state: None,
-            subtools: vec![SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None,
-            boolean: Default::default(),
-                id: 1,
-                name: format!("{} 1", settings.kind.short()),
-                visible: true,
-                bounds: mesh.bounds(),
-                wedge: false,
-                parked: None,
-            }],
-            active_tool: 0,
-            next_tool_id: 2,
+            session: Session::new(mesh, format!("{} 1", settings.kind.short()), budget),
             initial_subtools: 0,
             selftest: None,
             selftest_project: None,
@@ -1043,19 +1004,13 @@ impl App {
             file_dialog: None,
             last_dir: None,
             project_has_file: false,
-            morph_targets: std::collections::HashMap::new(),
             last_input: Instant::now(),
             last_quicksave: Instant::now(),
             quicksaved_at: (0, 0),
             automated: false,
             open_on_start: None,
             pending_doc: None,
-            doc: Multires::new(mesh, budget),
             camera: Camera::new(),
-            brush: Brush::default(),
-            history: History::new(32),
-            stroke: None,
-            stroke_brush: Brush::default(),
             tablet: None,
             pressure: None,
             tablet_error: None,
@@ -1098,11 +1053,6 @@ impl App {
             zs_selected: 0,
             zs_round_before: None,
             zm_bridge: None,
-            sculptris_before: None,
-            sculptris_track: (Vec::new(), Vec::new()),
-            sculptris_capped: false,
-            sculptris_changed: false,
-            sculptris_at: Vec::new(),
             bool_volumes: std::collections::HashMap::new(),
             bool_refused: false,
             gizmo_place: None,
@@ -1155,10 +1105,6 @@ impl App {
             frame_ms: 0.0,
             fps: 0.0,
             stroke_ms: 0.0,
-            stroke_pending: None,
-            stroke_from: Vec2::ZERO,
-            lazy_point: None,
-            drag_stamp: None,
             last_dab_count: 0,
             demo,
             demo_brushes: false,
@@ -1173,13 +1119,13 @@ impl App {
     }
 
     fn mesh(&self) -> &SculptMesh {
-        self.doc.mesh()
+        self.session.doc.mesh()
     }
 
     /// A stroke or a Transpose drag is in progress: operations that replace or reshape the
     /// active stack wait for it to end.
     fn busy(&self) -> bool {
-        self.stroke.is_some()
+        self.session.stroke.is_some()
             || self.transpose.is_some()
             || self.mask_press.is_some()
             || self.mask_stroke.is_some()
@@ -1206,17 +1152,17 @@ impl App {
     /// made active. Returns the time taken in ms.
     fn park_active(&mut self) -> f32 {
         let t = Instant::now();
-        self.doc.freeze_layers();
-        let mut doc = std::mem::replace(&mut self.doc, Self::placeholder());
+        self.session.doc.freeze_layers();
+        let mut doc = std::mem::replace(&mut self.session.doc, Self::placeholder());
         let mut doc_layers = std::mem::take(&mut doc.layers);
-        let stand_in = match self.subtools[self.active_tool].dynamic {
+        let stand_in = match self.session.subtools[self.session.active_tool].dynamic {
             Some(s) if doc.count() == 1 => dynamic::preview(doc.mesh(), &s),
             _ => doc.stand_in(STAND_IN_VERTICES),
         };
         let packed = doc.pack();
-        let mut history = std::mem::replace(&mut self.history, History::new(32));
+        let mut history = std::mem::replace(&mut self.session.history, History::new(32));
         history.drop_redo();
-        let tool = &mut self.subtools[self.active_tool];
+        let tool = &mut self.session.subtools[self.session.active_tool];
         tool.bounds = stand_in.bounds;
         let mut stand_in_vertices = stand_in.positions.len();
         if let Some(gfx) = self.gfx.as_mut() {
@@ -1238,7 +1184,7 @@ impl App {
     /// taken in ms.
     fn activate(&mut self, i: usize) -> f32 {
         let t = Instant::now();
-        let tool = &mut self.subtools[i];
+        let tool = &mut self.session.subtools[i];
         let Parked {
             packed, history, layers, ..
         } = *tool.parked.take().expect("only a parked subtool can be activated");
@@ -1250,10 +1196,10 @@ impl App {
             self.retopo_cage = None;
             self.retopo_placing = false;
         }
-        self.doc = packed.unpack();
-        self.doc.layers = layers;
-        self.history = history;
-        self.active_tool = i;
+        self.session.doc = packed.unpack();
+        self.session.doc.layers = layers;
+        self.session.history = history;
+        self.session.active_tool = i;
         // ZModeler's target and Bridge start belonged to the subtool that was active.
         self.zm_hover = None;
         self.zm_bridge = None;
@@ -1268,26 +1214,26 @@ impl App {
 
     /// Make subtool `i` the active one (SubTool list, or Alt + click on it).
     fn select_subtool(&mut self, i: usize) {
-        if i == self.active_tool || i >= self.subtools.len() || self.job_blocks("Selecting a subtool") || self.busy() {
+        if i == self.session.active_tool || i >= self.session.subtools.len() || self.job_blocks("Selecting a subtool") || self.busy() {
             return;
         }
         let park_ms = self.park_active();
         let unpack_ms = self.activate(i);
         self.status = format!(
             "{}: {} vertices at level {} · parked the previous one in {:.0} ms, rebuilt this one in {:.0} ms",
-            self.subtools[i].name,
+            self.session.subtools[i].name,
             fmt_count(self.mesh().vertex_count()),
-            self.doc.active(),
+            self.session.doc.active(),
             park_ms,
             unpack_ms
         );
         log::info!("{}", self.status);
-        self.workspace.notify(format!("Selected {}", self.subtools[i].name));
+        self.workspace.notify(format!("Selected {}", self.session.subtools[i].name));
     }
 
     fn new_tool_id(&mut self) -> u64 {
-        let id = self.next_tool_id;
-        self.next_tool_id += 1;
+        let id = self.session.next_tool_id;
+        self.session.next_tool_id += 1;
         id
     }
 
@@ -1299,7 +1245,7 @@ impl App {
             return;
         }
         let bounds = self.model_bounds();
-        let budget = self.doc.budget;
+        let budget = self.session.doc.budget;
         self.park_active();
         let t = Instant::now();
         let size = 0.5;
@@ -1311,19 +1257,19 @@ impl App {
             (bounds.min.z + bounds.max.z) * 0.5,
         );
         let p = p.into_iter().map(|q| q + center).collect();
-        self.doc = Multires::new(SculptMesh::from_raw_paired(p, i, g), budget);
+        self.session.doc = Multires::new(SculptMesh::from_raw_paired(p, i, g), budget);
         let id = self.new_tool_id();
         let name = format!("{} {id}", self.primitive.kind.short());
-        self.subtools.push(SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None,
+        self.session.subtools.push(SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None,
             boolean: Default::default(),
             id,
             name: name.clone(),
             visible: true,
-            bounds: self.doc.bounds(),
+            bounds: self.session.doc.bounds(),
             wedge: false,
             parked: None,
         });
-        self.active_tool = self.subtools.len() - 1;
+        self.session.active_tool = self.session.subtools.len() - 1;
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
@@ -1340,11 +1286,11 @@ impl App {
         if self.busy() {
             return;
         }
-        self.doc.freeze_layers();
-        let packed = self.doc.pack_copy();
-        let mut layers = self.doc.layers.clone();
+        self.session.doc.freeze_layers();
+        let packed = self.session.doc.pack_copy();
+        let mut layers = self.session.doc.layers.clone();
         layers.rec = None;
-        let stand_in = self.doc.stand_in(STAND_IN_VERTICES);
+        let stand_in = self.session.doc.stand_in(STAND_IN_VERTICES);
         let id = self.new_tool_id();
         let mut stand_in_vertices = stand_in.positions.len();
         if let Some(gfx) = self.gfx.as_mut() {
@@ -1352,15 +1298,15 @@ impl App {
                 stand_in_vertices = 0;
             }
         }
-        let name = format!("{} copy", self.subtools[self.active_tool].name);
-        let source = &self.subtools[self.active_tool];
+        let name = format!("{} copy", self.session.subtools[self.session.active_tool].name);
+        let source = &self.session.subtools[self.session.active_tool];
         let wedge = source.wedge;
         let folder = source.folder.clone();
         let sets = source.sets.clone();
         let dynamic = source.dynamic;
         let boolean = source.boolean;
-        self.subtools.insert(
-            self.active_tool + 1,
+        self.session.subtools.insert(
+            self.session.active_tool + 1,
             SubTool { folder, transpose_selected: false, sets, guides: Default::default(), dynamic, boolean,
                 id,
                 name: name.clone(),
@@ -1383,25 +1329,25 @@ impl App {
         if !self.geo_free("Mirror Copy") {
             return;
         }
-        if self.doc.zspheres.is_some() {
+        if self.session.doc.zspheres.is_some() {
             self.workspace.notify("Mirror Copy needs a polygon mesh · make an Adaptive Skin first");
             return;
         }
         let axis = self.workspace.mirror_axis;
-        let source = &self.subtools[self.active_tool];
+        let source = &self.session.subtools[self.session.active_tool];
         let name = format!("{} · Mirror {}", source.name, ["X", "Y", "Z"][axis]);
         let folder = source.folder.clone();
-        let doc = subtool_ops::mirror_copy(&self.doc, axis);
+        let doc = subtool_ops::mirror_copy(&self.session.doc, axis);
         let mut tool = self.parked_subtool(name, true, doc);
         tool.folder = folder;
-        self.subtools.insert(self.active_tool + 1, tool);
+        self.session.subtools.insert(self.session.active_tool + 1, tool);
         self.frame_camera();
     }
 
     /// Whether the active subtool has no subdivision levels, as SubTool › Split and Merge
     /// need (it says so when it has).
     fn without_levels(&mut self, what: &str) -> bool {
-        if self.doc.count() > 1 {
+        if self.session.doc.count() > 1 {
             self.workspace.notify(format!("{what} needs a subtool without subdivision levels · Geometry: Del Higher / Del Lower"));
             return false;
         }
@@ -1415,7 +1361,7 @@ impl App {
         if self.busy() || !self.topology_allowed(what) {
             return;
         }
-        let Some(mesh) = f(self.doc.mesh()) else {
+        let Some(mesh) = f(self.session.doc.mesh()) else {
             self.workspace.notify(format!("{what}: nothing to do on this subtool"));
             return;
         };
@@ -1427,8 +1373,8 @@ impl App {
         if self.busy() || !self.topology_allowed("Repair Mesh") {
             return;
         }
-        let before = self.doc.mesh().triangle_count();
-        let Some((mesh, report)) = repair::repaired(self.doc.mesh()) else {
+        let before = self.session.doc.mesh().triangle_count();
+        let Some((mesh, report)) = repair::repaired(self.session.doc.mesh()) else {
             self.workspace.notify("Repair Mesh: already closed and manifold · nothing to fix".to_string());
             return;
         };
@@ -1443,7 +1389,7 @@ impl App {
         if !self.without_levels(what) {
             return false;
         }
-        if !self.doc.layers.list.is_empty() {
+        if !self.session.doc.layers.list.is_empty() {
             self.workspace.notify(format!("{what}: bake or delete the layers first · Mesh › Layers"));
             return false;
         }
@@ -1487,9 +1433,9 @@ impl App {
             rx,
             cancel,
             name,
-            tool: self.subtools[self.active_tool].id,
-            edits: self.history.edits(),
-            level: self.doc.active(),
+            tool: self.session.subtools[self.session.active_tool].id,
+            edits: self.session.history.edits(),
+            level: self.session.doc.active(),
             started: Instant::now(),
             wedge_on,
         });
@@ -1548,7 +1494,7 @@ impl App {
                 return;
             }
         };
-        let same = self.subtools[self.active_tool].id == job.tool && self.history.edits() == job.edits && self.doc.active() == job.level;
+        let same = self.session.subtools[self.session.active_tool].id == job.tool && self.session.history.edits() == job.edits && self.session.doc.active() == job.level;
         if !same {
             self.workspace.notify(format!("{name} dropped: the subtool changed while it ran · run it again"));
             self.status.clear();
@@ -1556,12 +1502,12 @@ impl App {
         }
         match done {
             GeoDone::Topology { mesh, detail } => {
-                let levels = self.doc.count() > 1;
-                let before = self.doc.mesh().triangle_count();
+                let levels = self.session.doc.count() > 1;
+                let before = self.session.doc.mesh().triangle_count();
                 self.replace_topology(name, mesh);
-                let after = self.doc.mesh().triangle_count();
+                let after = self.session.doc.mesh().triangle_count();
                 if job.wedge_on {
-                    self.subtools[self.active_tool].wedge = true;
+                    self.session.subtools[self.session.active_tool].wedge = true;
                 }
                 self.status = format!("{name}: {} → {} triangles in {secs:.1} s{detail}", fmt_count(before), fmt_count(after));
                 log::info!("{}", self.status);
@@ -1571,18 +1517,18 @@ impl App {
                 }
             }
             GeoDone::UpdatedObj { doc, exact } => {
-                let old = std::mem::replace(&mut self.doc, *doc);
+                let old = std::mem::replace(&mut self.session.doc, *doc);
                 self.replace_levels("Update from OBJ", old.pack());
                 self.workspace.notify(if exact { "Updated the cage and kept the sculpted levels" } else { "Updated topology and projected detail" });
             }
             GeoDone::Uvs(u) => {
-                let old = self.doc.swap_uv_state((u.uvs, Vec::new()));
-                self.history.push(UndoStep::Uvs(old));
-                self.history.name_last("UV Unwrap");
+                let old = self.session.doc.swap_uv_state((u.uvs, Vec::new()));
+                self.session.history.push(UndoStep::Uvs(old));
+                self.session.history.name_last("UV Unwrap");
                 self.uv_stats = Some((self.uv_key(), u.stats.clone()));
                 let s = &u.stats;
                 self.status = format!("UV Unwrap: {} islands, {:.1} % distortion, {:.0} % coverage in {secs:.1} s", s.charts, s.distortion * 100.0, s.coverage * 100.0);
-                if self.doc.active() > 0 {
+                if self.session.doc.active() > 0 {
                     self.workspace.notify("UVs are on the lowest level · show it to export them with OBJ");
                 }
             }
@@ -1592,12 +1538,12 @@ impl App {
                     self.status.clear();
                     return;
                 }
-                if r.positions.len() != self.doc.mesh().vertex_count() {
+                if r.positions.len() != self.session.doc.mesh().vertex_count() {
                     self.workspace.notify("ProjectAll dropped: the subtool changed while it ran · run it again");
                     return;
                 }
-                let level = self.doc.active();
-                let mesh = self.doc.mesh_mut();
+                let level = self.session.doc.active();
+                let mesh = self.session.doc.mesh_mut();
                 let all: Vec<u32> = (0..mesh.chunks.len() as u32).collect();
                 if r.colors.is_some() {
                     paint::ensure(mesh);
@@ -1611,7 +1557,7 @@ impl App {
                 }
                 mesh.finish_edit(&all);
                 self.commit_stroke_named(stroke, level, "ProjectAll");
-                self.subtools[self.active_tool].bounds = self.doc.bounds();
+                self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
                 self.update_hover();
                 let n = r.moved + r.missed;
                 self.status = format!("ProjectAll: {} of {} vertices moved in {secs:.1} s", fmt_count(r.moved), fmt_count(n));
@@ -1620,8 +1566,8 @@ impl App {
                 }
             }
             GeoDone::RetopoReference(reference) => {
-                let active = self.subtools[self.active_tool].id;
-                self.retopo_cage = (active != reference.id && self.doc.count() == 1).then_some(active);
+                let active = self.session.subtools[self.session.active_tool].id;
+                self.retopo_cage = (active != reference.id && self.session.doc.count() == 1).then_some(active);
                 self.retopo_reference = Some(reference);
                 self.retopo_placing = false;
                 self.workspace.retopo_snap = true;
@@ -1630,13 +1576,13 @@ impl App {
             }
             GeoDone::Boolean { mesh, used } => {
                 let tris = mesh.triangle_count();
-                let n = self.subtools.iter().filter(|t| t.name.starts_with("Boolean")).count() + 1;
+                let n = self.session.subtools.iter().filter(|t| t.name.starts_with("Boolean")).count() + 1;
                 let bname = format!("Boolean {n}");
-                let budget = self.doc.budget;
+                let budget = self.session.doc.budget;
                 let tool = self.parked_subtool(bname.clone(), true, Multires::new(mesh, budget));
-                self.subtools.push(tool);
-                self.select_subtool(self.subtools.len() - 1);
-                for tool in &mut self.subtools {
+                self.session.subtools.push(tool);
+                self.select_subtool(self.session.subtools.len() - 1);
+                for tool in &mut self.session.subtools {
                     if used.contains(&tool.id) {
                         tool.visible = false;
                     }
@@ -1651,15 +1597,15 @@ impl App {
     /// The active subtool's whole stack replaced by `mesh` (one level), as one undo step
     /// that keeps the old stack packed.
     fn replace_topology(&mut self, what: &str, mesh: SculptMesh) {
-        let (before, after) = (self.doc.mesh().triangle_count(), mesh.triangle_count());
-        let budget = self.doc.budget;
-        let old = std::mem::replace(&mut self.doc, Multires::new(mesh, budget));
+        let (before, after) = (self.session.doc.mesh().triangle_count(), mesh.triangle_count());
+        let budget = self.session.doc.budget;
+        let old = std::mem::replace(&mut self.session.doc, Multires::new(mesh, budget));
         // Frozen subdivision levels stay frozen through topology changes.
-        self.doc.frozen = old.frozen.clone();
-        self.history.push(UndoStep::Replace(Box::new(old.pack())));
-        self.history.name_last(what);
-        self.morph_targets.remove(&self.subtools[self.active_tool].id);
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        self.session.doc.frozen = old.frozen.clone();
+        self.session.history.push(UndoStep::Replace(Box::new(old.pack())));
+        self.session.history.name_last(what);
+        self.session.morph_targets.remove(&self.session.subtools[self.session.active_tool].id);
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
@@ -1674,10 +1620,10 @@ impl App {
             return;
         }
         let settings = self.workspace.uv;
-        let base = self.doc.base_mesh();
+        let base = self.session.doc.base_mesh();
         let (positions, indices) = (base.positions.clone(), base.indices.clone());
         let groups: Vec<u16> = (0..base.triangle_count() as u32).map(|t| base.group(t)).collect();
-        let seams = self.doc.obj_layout.seams.clone();
+        let seams = self.session.doc.obj_layout.seams.clone();
         self.start_geo("UV Unwrap", false, move || Ok(GeoDone::Uvs(uv::unwrap_with_seams(&positions, &indices, &groups, &settings, &seams)?)));
     }
 
@@ -1689,39 +1635,39 @@ impl App {
 
     /// Geometry › UV Map › Delete UVs, as one undo step.
     fn uv_delete_now(&mut self) {
-        if self.busy() || self.doc.uvs().is_empty() {
+        if self.busy() || self.session.doc.uvs().is_empty() {
             return;
         }
-        let old = self.doc.swap_uv_state(Default::default());
-        self.history.push(UndoStep::Uvs(old));
-        self.history.name_last("Delete UVs");
+        let old = self.session.doc.swap_uv_state(Default::default());
+        self.session.history.push(UndoStep::Uvs(old));
+        self.session.history.name_last("Delete UVs");
         self.status = "UVs deleted".to_string();
     }
 
     /// A fingerprint of the active subtool's UVs (0 for none), to notice when they change.
     fn uv_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
-        let uvs = self.doc.uvs();
+        let uvs = self.session.doc.uvs();
         if uvs.is_empty() {
             return 0;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.subtools[self.active_tool].id, self.doc.generation, self.doc.uv_revision).hash(&mut h);
+        (self.session.subtools[self.session.active_tool].id, self.session.doc.generation, self.session.doc.uv_revision).hash(&mut h);
         h.finish() | 1
     }
 
     fn select_uv_island(&mut self, at: Vec2) {
-        self.uv_selected = uv::hit(self.doc.uvs(), at).map(|t| (self.subtools[self.active_tool].id, t));
+        self.uv_selected = uv::hit(self.session.doc.uvs(), at).map(|t| (self.session.subtools[self.session.active_tool].id, t));
     }
 
     fn edit_uvs(&mut self, edit: uv::Edit) {
-        if self.busy() || self.doc.uvs().is_empty() { return; }
-        let mut uvs = self.doc.uvs().to_vec();
-        let indices = &self.doc.base_mesh().indices;
+        if self.busy() || self.session.doc.uvs().is_empty() { return; }
+        let mut uvs = self.session.doc.uvs().to_vec();
+        let indices = &self.session.doc.base_mesh().indices;
         if matches!(edit, uv::Edit::Pack) {
             uv::pack_existing(indices, &mut uvs);
         } else {
-            let Some((_, tri)) = self.uv_selected.filter(|&(id, _)| id == self.subtools[self.active_tool].id) else { return };
+            let Some((_, tri)) = self.uv_selected.filter(|&(id, _)| id == self.session.subtools[self.session.active_tool].id) else { return };
             let Some(island) = uv::islands(indices, &uvs).into_iter().find(|i| i.contains(&tri)) else { return };
             let (lo, hi) = island.iter().flat_map(|&t| uvs[t]).fold(
                 (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)),
@@ -1737,15 +1683,15 @@ impl App {
                 });
             }
         }
-        let old = self.doc.swap_uv_state((uvs, self.doc.obj_layout.mapped.clone()));
-        self.history.push(UndoStep::Uvs(old));
-        self.history.name_last(if matches!(edit, uv::Edit::Pack) { "Pack UV islands" } else { "Edit UV island" });
+        let old = self.session.doc.swap_uv_state((uvs, self.session.doc.obj_layout.mapped.clone()));
+        self.session.history.push(UndoStep::Uvs(old));
+        self.session.history.name_last(if matches!(edit, uv::Edit::Pack) { "Pack UV islands" } else { "Edit UV island" });
     }
 
     fn uv_seam_press(&mut self) -> bool {
         let (o, d) = self.cursor_ray();
         let Some(hit) = self.mesh().raycast(o, d) else { return false };
-        if self.doc.active() != 0 {
+        if self.session.doc.active() != 0 {
             self.workspace.notify("Show the lowest subdivision level to mark seams");
             return true;
         }
@@ -1763,20 +1709,20 @@ impl App {
         }).unwrap();
         let (a, b) = (tri[edge], tri[(edge + 1) % 3]);
         let edge = [a.min(b), a.max(b)];
-        let seams = &mut self.doc.obj_layout.seams;
+        let seams = &mut self.session.doc.obj_layout.seams;
         let before = seams.clone();
         match seams.binary_search(&edge) {
             Ok(i) => { seams.remove(i); }
             Err(i) => seams.insert(i, edge),
         }
-        self.history.push(UndoStep::UvSeams(before));
+        self.session.history.push(UndoStep::UvSeams(before));
         true
     }
 
     fn paint_uv_seams(&self, ctx: &egui::Context) {
-        if !self.workspace.uv_seam_mode || self.doc.active() != 0 { return; }
+        if !self.workspace.uv_seam_mode || self.session.doc.active() != 0 { return; }
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("uv-seams"))).with_clip_rect(self.workspace.canvas);
-        for &[a, b] in &self.doc.obj_layout.seams {
+        for &[a, b] in &self.session.doc.obj_layout.seams {
             let at = |v: u32| self.project_front(self.mesh().positions[v as usize]).map(|p| egui::pos2(p.x / self.scale, p.y / self.scale));
             if let (Some(a), Some(b)) = (at(a), at(b)) {
                 painter.line_segment([a, b], egui::Stroke::new(2.0, egui::Color32::from_rgb(88, 165, 255)));
@@ -1792,17 +1738,17 @@ impl App {
             self.workspace.uv_info = None;
             return;
         }
-        let picked = self.uv_selected.filter(|&(id, _)| id == self.subtools[self.active_tool].id);
+        let picked = self.uv_selected.filter(|&(id, _)| id == self.session.subtools[self.session.active_tool].id);
         let image_key = key ^ picked.map_or(0, |(_, t)| (t as u64 + 1).rotate_left(32)) ^ ((self.workspace.uv_checker as u64) << 63);
         self.workspace.uv_island_selected = picked.is_some();
         if self.workspace.uv_layout.as_ref().is_none_or(|l| l.0 != image_key) {
             const SIZE: usize = 256;
-            let mut island = picked.and_then(|(_, t)| uv::islands(&self.doc.base_mesh().indices, self.doc.uvs()).into_iter().find(|i| i.contains(&t))).unwrap_or_default();
+            let mut island = picked.and_then(|(_, t)| uv::islands(&self.session.doc.base_mesh().indices, self.session.doc.uvs()).into_iter().find(|i| i.contains(&t))).unwrap_or_default();
             island.sort_unstable();
-            self.workspace.uv_layout = Some((image_key, SIZE, uv::layout_preview(self.doc.uvs(), SIZE, &island, self.workspace.uv_checker)));
+            self.workspace.uv_layout = Some((image_key, SIZE, uv::layout_preview(self.session.doc.uvs(), SIZE, &island, self.workspace.uv_checker)));
         }
         let stats = self.uv_stats.as_ref().filter(|s| s.0 == key).map(|s| s.1.clone());
-        self.workspace.uv_info = Some((self.doc.uvs().len(), stats));
+        self.workspace.uv_info = Some((self.session.doc.uvs().len(), stats));
     }
 
     /// Geometry › Texture Maps › Normal Map / Displacement / Color Map: check the subtool
@@ -1810,9 +1756,9 @@ impl App {
     fn bake_ask(&mut self, kind: bake::Kind) {
         let why = if self.bake_job.is_some() || self.bake_batch.is_some() {
             Some("a bake is already running")
-        } else if self.doc.uvs().is_empty() {
+        } else if self.session.doc.uvs().is_empty() {
             Some("needs UVs · Unwrap in Geometry › UV Map first")
-        } else if kind.needs_levels() && self.doc.count() < 2 {
+        } else if kind.needs_levels() && self.session.doc.count() < 2 {
             Some("needs subdivision levels · Divide and sculpt the detail first")
         } else {
             None
@@ -1832,11 +1778,11 @@ impl App {
     /// Bake a map of `kind` from the active subtool on a thread of its own and save it to
     /// `path`; [`poll_bake`](Self::poll_bake) reports it. What it reads is copied first.
     fn start_bake(&mut self, kind: bake::Kind, path: String) {
-        if self.bake_job.is_some() || self.bake_batch.is_some() || self.doc.uvs().is_empty() || (kind.needs_levels() && self.doc.count() < 2) {
+        if self.bake_job.is_some() || self.bake_batch.is_some() || self.session.doc.uvs().is_empty() || (kind.needs_levels() && self.session.doc.count() < 2) {
             return;
         }
         let t = Instant::now();
-        let src = bake::Source::of(&mut self.doc, kind);
+        let src = bake::Source::of(&mut self.session.doc, kind);
         log::info!("bake: read {} triangles in {:.0} ms", fmt_count(src.places.len()), t.elapsed().as_secs_f32() * 1000.0);
         let settings = self.workspace.bake;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1851,7 +1797,7 @@ impl App {
             .unwrap_or_else(|_| Err("the bake failed".to_string()));
             let _ = tx.send(r);
         });
-        let subtool = self.subtools[self.active_tool].id;
+        let subtool = self.session.subtools[self.session.active_tool].id;
         let gl_tangent = settings.space == bake::Space::Tangent && !settings.flip_g;
         self.bake_job = Some(BakeJob { rx, kind, path, started: t, subtool, gl_tangent });
         self.workspace.baking = true;
@@ -1907,9 +1853,9 @@ impl App {
 
     fn start_batch_maps(&mut self, folder: &Path) {
         if self.bake_job.is_some() || self.bake_batch.is_some() { return; }
-        let active = self.doc.pack_copy();
-        let tools = self.subtools.iter().enumerate().filter_map(|(i, t)| {
-            let data = if i == self.active_tool { &active } else if t.visible { &t.parked.as_ref()?.packed } else { return None };
+        let active = self.session.doc.pack_copy();
+        let tools = self.session.subtools.iter().enumerate().filter_map(|(i, t)| {
+            let data = if i == self.session.active_tool { &active } else if t.visible { &t.parked.as_ref()?.packed } else { return None };
             data.has_uvs().then(|| (t.name.clone(), data.clone()))
         }).collect::<Vec<_>>();
         if tools.is_empty() {
@@ -1954,17 +1900,17 @@ impl App {
         let mut camera = self.camera.clone();
         camera.aspect = w as f32 / h as f32;
         let mut scene = bpr::Scene::new(camera, w, h, look, base, self.workspace.layout.document.back);
-        let active = self.subtools[self.active_tool].dynamic.filter(|_| self.doc.count() == 1);
-        match (&self.doc.zspheres, active) {
+        let active = self.session.subtools[self.session.active_tool].dynamic.filter(|_| self.session.doc.count() == 1);
+        match (&self.session.doc.zspheres, active) {
             (Some(t), _) if self.zs_preview => match t.skin(self.workspace.zsphere_detail) {
                 Ok(skin) => scene.add(&skin),
-                Err(_) => scene.add(self.doc.mesh()),
+                Err(_) => scene.add(self.session.doc.mesh()),
             },
-            (None, Some(d)) => scene.add(&dynamic::build(self.doc.mesh(), &d.fitted(self.doc.mesh(), dynamic::MAX_TRIANGLES))),
-            _ => scene.add(self.doc.mesh()),
+            (None, Some(d)) => scene.add(&dynamic::build(self.session.doc.mesh(), &d.fitted(self.session.doc.mesh(), dynamic::MAX_TRIANGLES))),
+            _ => scene.add(self.session.doc.mesh()),
         }
         if !self.workspace.solo {
-            for t in self.subtools.iter().filter(|t| t.visible) {
+            for t in self.session.subtools.iter().filter(|t| t.visible) {
                 if let Some(p) = &t.parked {
                     if let Ok(doc) = p.packed.clone().try_unpack() {
                         match t.dynamic.filter(|_| doc.count() == 1) {
@@ -2377,18 +2323,18 @@ impl App {
             self.start_turntable(path, true);
         }
         for (kind, path) in std::mem::take(&mut self.bake_on_start) {
-            if kind.needs_levels() && self.doc.count() < 2 {
+            if kind.needs_levels() && self.session.doc.count() < 2 {
                 log::error!("{}: the active subtool has no subdivision levels", kind.name());
                 continue;
             }
-            if self.doc.uvs().is_empty() {
+            if self.session.doc.uvs().is_empty() {
                 self.uv_unwrap_now();
             }
             self.start_bake(kind, path);
             self.poll_bake(true);
         }
         if let Some(level) = self.level_on_start.take() {
-            self.set_level(level.min(self.doc.top()));
+            self.set_level(level.min(self.session.doc.top()));
         }
         if let Some(path) = self.gltf_on_start.take() {
             self.gltf_path = path;
@@ -2403,11 +2349,11 @@ impl App {
         if !self.geo_free("Decimation") {
             return;
         }
-        if !self.doc.layers.list.is_empty() {
+        if !self.session.doc.layers.list.is_empty() {
             self.workspace.notify("Decimation: bake or delete the layers first · Mesh › Layers");
             return;
         }
-        let mesh = decimate::Raw::of(self.doc.mesh());
+        let mesh = decimate::Raw::of(self.session.doc.mesh());
         let settings = self.workspace.decimation;
         self.start_geo("Decimation", false, move || {
             let d = decimate::decimate_raw(&mesh, &settings).ok_or("nothing to decimate at this percentage")?;
@@ -2423,8 +2369,8 @@ impl App {
             return;
         }
         let mut packed = Vec::new();
-        for (i, tool) in self.subtools.iter().enumerate() {
-            if i == self.active_tool || !tool.visible {
+        for (i, tool) in self.session.subtools.iter().enumerate() {
+            if i == self.session.active_tool || !tool.visible {
                 continue;
             }
             if let Some(p) = &tool.parked {
@@ -2435,7 +2381,7 @@ impl App {
             self.workspace.notify("ProjectAll: no other subtool is visible · show the one to project from");
             return;
         }
-        let mesh = self.doc.mesh().clone();
+        let mesh = self.session.doc.mesh().clone();
         let settings = self.workspace.project;
         self.start_geo("ProjectAll", false, move || {
             let mut docs = Vec::with_capacity(packed.len());
@@ -2463,12 +2409,12 @@ impl App {
         if !self.geo_free("ZRemesher") || !self.topology_allowed("ZRemesher") {
             return;
         }
-        let mesh = self.doc.mesh().clone();
+        let mesh = self.session.doc.mesh().clone();
         let settings = zremesh::Settings {
             mirror: self.workspace.zremesh_plane(mesh.bounds()),
             ..self.workspace.zremesh
         };
-        let guides = guide_lines(&self.subtools[self.active_tool].guides);
+        let guides = guide_lines(&self.session.subtools[self.session.active_tool].guides);
         self.start_geo("ZRemesher", false, move || {
             let (out, stats) = zremesh::zremesh(&mesh, &settings, &guides)?;
             log::info!("ZRemesher: {stats:?}");
@@ -2494,14 +2440,14 @@ impl App {
     /// The active subtool becomes `mesh` (a new topology: undo history and its Morph Target
     /// go).
     fn replace_active_mesh(&mut self, mesh: SculptMesh) {
-        let budget = self.doc.budget;
-        let frozen = self.doc.frozen.take();
-        self.doc = Multires::new(mesh, budget);
-        self.doc.frozen = frozen;
-        self.history = History::new(32);
-        let tool = &mut self.subtools[self.active_tool];
-        self.morph_targets.remove(&tool.id);
-        tool.bounds = self.doc.bounds();
+        let budget = self.session.doc.budget;
+        let frozen = self.session.doc.frozen.take();
+        self.session.doc = Multires::new(mesh, budget);
+        self.session.doc.frozen = frozen;
+        self.session.history = History::new(32);
+        let tool = &mut self.session.subtools[self.session.active_tool];
+        self.session.morph_targets.remove(&tool.id);
+        tool.bounds = self.session.doc.bounds();
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
@@ -2514,32 +2460,32 @@ impl App {
         if self.busy() || !self.without_levels("Merge Down") {
             return;
         }
-        let below = self.active_tool + 1;
-        let Some(parked) = self.subtools.get(below).and_then(|t| t.parked.as_ref()) else {
+        let below = self.session.active_tool + 1;
+        let Some(parked) = self.session.subtools.get(below).and_then(|t| t.parked.as_ref()) else {
             self.workspace.notify("Merge Down: there is no subtool below this one");
             return;
         };
         let other = parked.packed.clone().unpack();
         if other.count() > 1 {
-            self.workspace.notify(format!("Merge Down: {} has subdivision levels · Del Higher / Del Lower first", self.subtools[below].name));
+            self.workspace.notify(format!("Merge Down: {} has subdivision levels · Del Higher / Del Lower first", self.session.subtools[below].name));
             return;
         }
-        let mesh = subtool_ops::merged(self.doc.mesh(), other.mesh());
-        let removed = self.subtools.remove(below);
+        let mesh = subtool_ops::merged(self.session.doc.mesh(), other.mesh());
+        let removed = self.session.subtools.remove(below);
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.drop_stand_in(removed.id);
         }
-        self.morph_targets.remove(&removed.id);
+        self.session.morph_targets.remove(&removed.id);
         self.replace_active_mesh(mesh);
-        self.workspace.notify(format!("Merged {} into {}", removed.name, self.subtools[self.active_tool].name));
+        self.workspace.notify(format!("Merged {} into {}", removed.name, self.session.subtools[self.session.active_tool].name));
     }
 
     /// Put `meshes` (name, mesh) in as parked subtools right after the active one.
     fn insert_after_active(&mut self, meshes: Vec<(String, SculptMesh)>) {
-        let budget = self.doc.budget;
+        let budget = self.session.doc.budget;
         for (k, (name, mesh)) in meshes.into_iter().enumerate() {
             let tool = self.parked_subtool(name, true, Multires::new(mesh, budget));
-            self.subtools.insert(self.active_tool + 1 + k, tool);
+            self.session.subtools.insert(self.session.active_tool + 1 + k, tool);
         }
     }
 
@@ -2553,14 +2499,14 @@ impl App {
         }
         // Each part in order: the active subtool as it is, the others packed.
         let mut parts: Vec<(u64, String, Option<multires::Packed>, boolean::BoolOp)> = Vec::new();
-        for (i, tool) in self.subtools.iter().enumerate() {
-            if i == self.active_tool {
+        for (i, tool) in self.session.subtools.iter().enumerate() {
+            if i == self.session.active_tool {
                 parts.push((tool.id, tool.name.clone(), None, tool.boolean));
             } else if let Some(p) = tool.parked.as_ref().filter(|_| tool.visible) {
                 parts.push((tool.id, tool.name.clone(), Some(p.packed.clone()), tool.boolean));
             }
         }
-        let active = self.doc.mesh().clone();
+        let active = self.session.doc.mesh().clone();
         let resolution = self.workspace.boolean_resolution.round() as u32;
         self.start_geo("Make Boolean Mesh", false, move || {
             let used: Vec<u64> = parts.iter().map(|p| p.0).collect();
@@ -2588,7 +2534,7 @@ impl App {
         if self.busy() || !self.without_levels("Split Hidden") {
             return;
         }
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         if mesh.hidden.is_empty() {
             self.workspace.notify("Split Hidden: nothing is hidden");
             return;
@@ -2597,7 +2543,7 @@ impl App {
             self.workspace.notify("Split Hidden: everything is hidden");
             return;
         };
-        let name = format!("{} hidden", self.subtools[self.active_tool].name);
+        let name = format!("{} hidden", self.session.subtools[self.session.active_tool].name);
         self.replace_active_mesh(shown);
         self.insert_after_active(vec![(name.clone(), hidden)]);
         self.workspace.notify(format!("Split the hidden polygons into {name}"));
@@ -2609,7 +2555,7 @@ impl App {
         if self.busy() || !self.without_levels("Groups Split") {
             return;
         }
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         let mut ids: Vec<u16> = (0..mesh.triangle_count() as u32).map(|t| mesh.group(t)).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -2617,7 +2563,7 @@ impl App {
             self.workspace.notify("Groups Split: this subtool is one polygroup");
             return;
         }
-        let base = self.subtools[self.active_tool].name.clone();
+        let base = self.session.subtools[self.session.active_tool].name.clone();
         let mut parts: Vec<(String, SculptMesh)> = ids
             .iter()
             .filter_map(|&g| subtool_ops::part(mesh, |t| mesh.group(t) == g).map(|m| (format!("{base} {g}"), m)))
@@ -2635,13 +2581,13 @@ impl App {
         if self.busy() {
             return;
         }
-        let b = self.doc.bounds();
+        let b = self.session.doc.bounds();
         let thickness = (b.max - b.min).max_element() * self.workspace.extract_thick / 100.0;
-        let Some(shell) = subtool_ops::extracted(self.doc.mesh(), thickness) else {
+        let Some(shell) = subtool_ops::extracted(self.session.doc.mesh(), thickness) else {
             self.workspace.notify("Extract: mask the part to extract first (Ctrl + drag)");
             return;
         };
-        let name = format!("{} extract", self.subtools[self.active_tool].name);
+        let name = format!("{} extract", self.session.subtools[self.session.active_tool].name);
         self.insert_after_active(vec![(name.clone(), shell)]);
         self.workspace.notify(format!("Extracted {name}"));
     }
@@ -2652,17 +2598,17 @@ impl App {
         if self.busy() {
             return;
         }
-        if self.subtools.len() < 2 {
+        if self.session.subtools.len() < 2 {
             self.workspace.notify("The last subtool cannot be deleted");
             return;
         }
-        let removed = self.subtools.remove(self.active_tool);
+        let removed = self.session.subtools.remove(self.session.active_tool);
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
-        self.doc = Self::placeholder();
-        self.history = History::new(32);
-        let next = self.active_tool.min(self.subtools.len() - 1);
+        self.session.doc = Self::placeholder();
+        self.session.history = History::new(32);
+        let next = self.session.active_tool.min(self.session.subtools.len() - 1);
         self.activate(next);
         if self.tpose.as_ref().is_some_and(|t| t.proxy == removed.id) {
             self.tpose_forget();
@@ -2672,19 +2618,19 @@ impl App {
 
     /// Move the active subtool up (-1) or down (+1) in the list.
     fn move_subtool(&mut self, by: i32) {
-        let i = self.active_tool;
+        let i = self.session.active_tool;
         let j = i as i64 + by as i64;
-        if j < 0 || j >= self.subtools.len() as i64 {
+        if j < 0 || j >= self.session.subtools.len() as i64 {
             return;
         }
-        self.subtools.swap(i, j as usize);
-        self.active_tool = j as usize;
+        self.session.subtools.swap(i, j as usize);
+        self.session.active_tool = j as usize;
     }
 
     /// Show or hide a parked subtool. The active one is always shown.
     fn toggle_subtool(&mut self, i: usize) {
-        if i != self.active_tool {
-            if let Some(t) = self.subtools.get_mut(i) {
+        if i != self.session.active_tool {
+            if let Some(t) = self.session.subtools.get_mut(i) {
                 t.visible = !t.visible;
             }
         }
@@ -2697,7 +2643,7 @@ impl App {
         }
         if !kind.is_map() {
             // Reshape the shown level as one stroke (other levels follow, undo as usual).
-            let Some(new) = deform::shaped(self.doc.mesh(), kind, value) else {
+            let Some(new) = deform::shaped(self.session.doc.mesh(), kind, value) else {
                 self.workspace.notify(format!("{}: nothing to move", kind.label()));
                 return;
             };
@@ -2705,7 +2651,7 @@ impl App {
             self.workspace.notify(format!("{} {:+.0} applied", kind.label(), value));
             return;
         }
-        self.apply_transform(subtool::deform_map(kind, value, self.doc.bounds(), self.workspace.size_axes));
+        self.apply_transform(subtool::deform_map(kind, value, self.session.doc.bounds(), self.workspace.size_axes));
         self.workspace
             .notify(format!("{} {:+.0} applied", kind.label(), value));
     }
@@ -2713,15 +2659,15 @@ impl App {
     /// Put `new` positions into the shown level as one stroke named `name` (other levels
     /// follow, undo as usual).
     fn reshape_shown(&mut self, name: &str, new: &[Vec3]) {
-        let level = self.doc.active();
-        let mesh = self.doc.mesh_mut();
+        let level = self.session.doc.active();
+        let mesh = self.session.doc.mesh_mut();
         let all: Vec<u32> = (0..mesh.chunks.len() as u32).collect();
         let mut stroke = Stroke::begin(false, false, false);
         stroke.snapshot_now(mesh, &all);
         mesh.positions.copy_from_slice(new);
         mesh.finish_edit(&all);
         self.commit_stroke_named(stroke, level, name);
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
         self.update_hover();
     }
 
@@ -2730,29 +2676,29 @@ impl App {
     /// subdivision levels, and during a stroke on a model whose preview is large; a small
     /// preview follows the stroke live.
     fn update_dynamic(&mut self) {
-        if self.workspace.uv_checker && self.doc.active() == 0 && !self.doc.uvs().is_empty() && !self.busy() {
-            let tool = self.subtools[self.active_tool].id;
-            let key = Some((tool, self.doc.generation, self.uv_key() ^ self.history.edits().rotate_left(23), dynamic::Settings { smooth: 254, ..Default::default() }));
+        if self.workspace.uv_checker && self.session.doc.active() == 0 && !self.session.doc.uvs().is_empty() && !self.busy() {
+            let tool = self.session.subtools[self.session.active_tool].id;
+            let key = Some((tool, self.session.doc.generation, self.uv_key() ^ self.session.history.edits().rotate_left(23), dynamic::Settings { smooth: 254, ..Default::default() }));
             let Some(gfx) = self.gfx.as_mut() else { return };
             if key != self.dynamic_key {
                 gfx.drop_stand_in(render::DYNAMIC_KEY);
-                gfx.dynamic = uv::checker_mesh(self.doc.mesh(), self.doc.uvs(), &self.doc.obj_layout.mapped)
+                gfx.dynamic = uv::checker_mesh(self.session.doc.mesh(), self.session.doc.uvs(), &self.session.doc.obj_layout.mapped)
                     .is_some_and(|preview| gfx.upload_stand_in(render::DYNAMIC_KEY, &preview));
                 self.dynamic_key = key;
             }
             return;
         }
         // ZSpheres with A: the skin in place of the spheres, made again after each edit.
-        if self.doc.zspheres.is_some() {
-            let tool = &self.subtools[self.active_tool];
+        if self.session.doc.zspheres.is_some() {
+            let tool = &self.session.subtools[self.session.active_tool];
             let wanted = self.zs_preview && (!self.busy() || self.turntable.is_some());
-            let key = wanted.then(|| (tool.id, self.doc.generation, self.history.edits() ^ (self.workspace.zsphere_detail.to_bits() as u64) << 32, dynamic::Settings { smooth: 255, ..Default::default() }));
+            let key = wanted.then(|| (tool.id, self.session.doc.generation, self.session.history.edits() ^ (self.workspace.zsphere_detail.to_bits() as u64) << 32, dynamic::Settings { smooth: 255, ..Default::default() }));
             let Some(gfx) = self.gfx.as_mut() else { return };
             if key != self.dynamic_key {
                 gfx.dynamic = false;
                 gfx.drop_stand_in(render::DYNAMIC_KEY);
                 if wanted {
-                    if let Ok(skin) = self.doc.zspheres.as_ref().unwrap().skin(self.workspace.zsphere_detail) {
+                    if let Ok(skin) = self.session.doc.zspheres.as_ref().unwrap().skin(self.workspace.zsphere_detail) {
                         let pv = dynamic::preview(&skin, &dynamic::Settings { smooth: 0, ..Default::default() });
                         gfx.dynamic = gfx.upload_stand_in(render::DYNAMIC_KEY, &pv);
                     }
@@ -2761,20 +2707,20 @@ impl App {
             }
             return;
         }
-        let tool = &self.subtools[self.active_tool];
-        let settings = tool.dynamic.filter(|_| self.doc.count() == 1 && !self.workspace.polyframe);
+        let tool = &self.session.subtools[self.session.active_tool];
+        let settings = tool.dynamic.filter(|_| self.session.doc.count() == 1 && !self.workspace.polyframe);
         let live = settings.is_some_and(|s| {
-            let fitted = s.fitted(self.doc.mesh(), dynamic::MAX_TRIANGLES);
-            self.doc.mesh().triangle_count() << (2 * fitted.steps()) <= 400_000
+            let fitted = s.fitted(self.session.doc.mesh(), dynamic::MAX_TRIANGLES);
+            self.session.doc.mesh().triangle_count() << (2 * fitted.steps()) <= 400_000
         });
         let stroking = self.busy() && self.turntable.is_none();
         let wanted = settings.filter(|_| !stroking || live);
-        let key = wanted.map(|s| (tool.id, self.doc.generation, if stroking { u64::MAX - self.history.edits() } else { self.history.edits() }, s));
+        let key = wanted.map(|s| (tool.id, self.session.doc.generation, if stroking { u64::MAX - self.session.history.edits() } else { self.session.history.edits() }, s));
         let Some(gfx) = self.gfx.as_mut() else { return };
         if key != self.dynamic_key || (stroking && live) {
             match wanted {
                 Some(s) => {
-                    let pv = dynamic::preview(self.doc.mesh(), &s);
+                    let pv = dynamic::preview(self.session.doc.mesh(), &s);
                     gfx.dynamic = gfx.upload_stand_in(render::DYNAMIC_KEY, &pv);
                 }
                 None => {
@@ -2796,14 +2742,14 @@ impl App {
         if !self.geo_free("Dynamics") {
             return;
         }
-        if self.doc.zspheres.is_some() {
+        if self.session.doc.zspheres.is_some() {
             self.workspace.notify("Dynamics: skin the ZSpheres first (Make Adaptive Skin)");
             return;
         }
         // Colliders: the other visible subtools and the simulation's floor.
         let mut others = Vec::new();
         if !self.workspace.solo {
-            for t in self.subtools.iter().filter(|t| t.visible) {
+            for t in self.session.subtools.iter().filter(|t| t.visible) {
                 if let Some(p) = &t.parked {
                     if let Ok(doc) = p.packed.clone().try_unpack() {
                         others.push(doc);
@@ -2814,7 +2760,7 @@ impl App {
         let meshes: Vec<&SculptMesh> = others.iter().map(|d| d.mesh()).collect();
         let floor = meshes.iter().flat_map(|m| m.positions.iter().map(|p| p.y)).fold(-1.12f32, f32::min);
         let colliders = (!meshes.is_empty()).then(|| project_all::Sources::new(&meshes));
-        let cloth = dynamics::Cloth::new(self.doc.mesh(), colliders, floor);
+        let cloth = dynamics::Cloth::new(self.session.doc.mesh(), colliders, floor);
         drop(others);
         let settings = self.workspace.dynamics;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2831,12 +2777,12 @@ impl App {
                 let _ = tx.send((true, settings.steps, x));
             }
         });
-        let level = self.doc.active();
-        let mesh = self.doc.mesh_mut();
+        let level = self.session.doc.active();
+        let mesh = self.session.doc.mesh_mut();
         let all: Vec<u32> = (0..mesh.chunks.len() as u32).collect();
         let mut stroke = Stroke::begin(false, false, false);
         stroke.snapshot_now(mesh, &all);
-        self.sim = Some(SimJob { rx, stop, stroke, level, tool: self.subtools[self.active_tool].id, steps: settings.steps, started: Instant::now() });
+        self.sim = Some(SimJob { rx, stop, stroke, level, tool: self.session.subtools[self.session.active_tool].id, steps: settings.steps, started: Instant::now() });
         self.workspace.simulating = true;
         self.status = "Simulating…".to_string();
     }
@@ -2865,8 +2811,8 @@ impl App {
         }
         let (tool, level, steps, started) = (job.tool, job.level, job.steps, job.started);
         if let Some((step, x)) = latest {
-            if self.subtools[self.active_tool].id == tool && self.doc.active() == level && x.len() == self.doc.mesh().vertex_count() {
-                let mesh = self.doc.mesh_mut();
+            if self.session.subtools[self.session.active_tool].id == tool && self.session.doc.active() == level && x.len() == self.session.doc.mesh().vertex_count() {
+                let mesh = self.session.doc.mesh_mut();
                 mesh.positions.copy_from_slice(&x);
                 let all: Vec<u32> = (0..mesh.chunks.len() as u32).collect();
                 mesh.finish_edit(&all);
@@ -2876,9 +2822,9 @@ impl App {
         if done {
             let job = self.sim.take().unwrap();
             self.workspace.simulating = false;
-            if self.subtools[self.active_tool].id == tool && self.doc.active() == level {
+            if self.session.subtools[self.session.active_tool].id == tool && self.session.doc.active() == level {
                 self.commit_stroke_named(job.stroke, level, "Simulation");
-                self.subtools[self.active_tool].bounds = self.doc.bounds();
+                self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
                 self.status = format!("Simulation done in {:.1} s · one undo step", started.elapsed().as_secs_f32());
             } else {
                 self.status = "Simulation dropped: the subtool changed".to_string();
@@ -2890,9 +2836,9 @@ impl App {
     /// FiberMesh › Preview: keep the fibres of the active subtool on the GPU up to date
     /// (made again after each edit and settings change, not during strokes).
     fn update_fibers(&mut self) {
-        let tool = self.subtools[self.active_tool].id;
-        let wanted = self.workspace.fiber_preview && self.doc.zspheres.is_none();
-        let key = wanted.then(|| (tool, self.doc.generation, self.history.edits(), self.workspace.fiber));
+        let tool = self.session.subtools[self.session.active_tool].id;
+        let wanted = self.workspace.fiber_preview && self.session.doc.zspheres.is_none();
+        let key = wanted.then(|| (tool, self.session.doc.generation, self.session.history.edits(), self.workspace.fiber));
         if self.busy() && wanted {
             return;
         }
@@ -2903,7 +2849,7 @@ impl App {
         gfx.fibers = false;
         gfx.drop_stand_in(render::FIBER_KEY);
         if wanted {
-            if let Some(f) = fiber::grow(self.doc.mesh(), &self.workspace.fiber) {
+            if let Some(f) = fiber::grow(self.session.doc.mesh(), &self.workspace.fiber) {
                 let pv = dynamic::preview(&f, &dynamic::Settings { smooth: 0, ..Default::default() });
                 gfx.fibers = gfx.upload_stand_in(render::FIBER_KEY, &pv);
             }
@@ -2917,18 +2863,18 @@ impl App {
             return;
         }
         let t = Instant::now();
-        let Some(fibers) = fiber::grow(self.doc.mesh(), &self.workspace.fiber) else {
+        let Some(fibers) = fiber::grow(self.session.doc.mesh(), &self.workspace.fiber) else {
             self.workspace.notify("FiberMesh: no surface to grow on");
             return;
         };
-        let source = self.subtools[self.active_tool].name.clone();
-        let budget = self.doc.budget;
+        let source = self.session.subtools[self.session.active_tool].name.clone();
+        let budget = self.session.doc.budget;
         self.park_active();
-        self.doc = Multires::new(fibers, budget);
+        self.session.doc = Multires::new(fibers, budget);
         let id = self.new_tool_id();
         let name = format!("Fibers_{source}");
-        self.subtools.push(SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None, boolean: Default::default(), id, name: name.clone(), visible: true, bounds: self.doc.bounds(), wedge: false, parked: None });
-        self.active_tool = self.subtools.len() - 1;
+        self.session.subtools.push(SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None, boolean: Default::default(), id, name: name.clone(), visible: true, bounds: self.session.doc.bounds(), wedge: false, parked: None });
+        self.session.active_tool = self.session.subtools.len() - 1;
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
@@ -2941,23 +2887,23 @@ impl App {
     /// Geometry › Dynamic Subdiv › Apply: the preview becomes the model (one undo step) and
     /// Dynamic goes off. With Smooth Subdiv alone it becomes real subdivision levels instead.
     fn dynamic_apply_now(&mut self) {
-        let Some(s) = self.subtools[self.active_tool].dynamic else { return };
-        if self.busy() || self.doc.count() > 1 {
+        let Some(s) = self.session.subtools[self.session.active_tool].dynamic else { return };
+        if self.busy() || self.session.doc.count() > 1 {
             return;
         }
-        let s = s.fitted(self.doc.mesh(), dynamic::MAX_TRIANGLES);
+        let s = s.fitted(self.session.doc.mesh(), dynamic::MAX_TRIANGLES);
         if s.flat == 0 && s.qgrid == 0 && s.thickness <= 0.0 {
             for _ in 0..s.smooth {
                 self.divide();
             }
             self.status = format!("Dynamic Subdiv applied as {} subdivision levels", s.smooth);
         } else {
-            let m = dynamic::applied(self.doc.mesh(), &s);
+            let m = dynamic::applied(self.session.doc.mesh(), &s);
             let n = m.triangle_count();
             self.replace_topology("Apply Dynamic Subdiv", m);
             self.status = format!("Dynamic Subdiv applied: {} triangles", fmt_count(n));
         }
-        self.subtools[self.active_tool].dynamic = None;
+        self.session.subtools[self.session.active_tool].dynamic = None;
         self.workspace.dynamic_subdiv = None;
         self.workspace.notify(self.status.clone());
     }
@@ -2965,11 +2911,11 @@ impl App {
     /// Show `tree` as the active subtool's mesh, without an undo step (during a drag, and
     /// for the step [`end_zsphere`](Self::end_zsphere) records).
     fn zsphere_show(&mut self, tree: zsphere::Tree) {
-        let budget = self.doc.budget;
+        let budget = self.session.doc.budget;
         let mut doc = Multires::new(tree.display(), budget);
         doc.zspheres = Some(tree);
-        self.doc = doc;
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        self.session.doc = doc;
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
@@ -2989,7 +2935,7 @@ impl App {
     /// Move drags it, Scale sizes it; X symmetry does the same to its mirror image. Off
     /// the spheres it turns the view.
     fn begin_zsphere(&mut self) {
-        let Some(mut tree) = self.doc.zspheres.clone() else { return };
+        let Some(mut tree) = self.session.doc.zspheres.clone() else { return };
         let (o, d) = self.cursor_ray();
         let Some(hit) = self.mesh().raycast(o, d) else {
             self.begin_nav(MouseButton::Left);
@@ -2999,12 +2945,12 @@ impl App {
         self.zs_selected = i;
         let sym = self.workspace.symmetry;
         let mirror = if sym { tree.mirror_of(i).filter(|&m| m != i) } else { None };
-        let before = self.doc.pack_copy();
+        let before = self.session.doc.pack_copy();
         let (alt, shift) = (self.modifiers.alt_key(), self.modifiers.shift_key());
         let commit = |app: &mut Self, tree: zsphere::Tree, name: &str, before: multires::Packed| {
             app.zsphere_show(tree);
-            app.history.push(UndoStep::Replace(Box::new(before)));
-            app.history.name_last(name);
+            app.session.history.push(UndoStep::Replace(Box::new(before)));
+            app.session.history.name_last(name);
         };
         if alt {
             let mut gone = vec![i];
@@ -3079,7 +3025,7 @@ impl App {
     /// The ZSphere drag follows the cursor.
     fn zsphere_move(&mut self) {
         let Some(drag) = &self.zs_drag else { return };
-        let Some(mut tree) = self.doc.zspheres.clone() else { return };
+        let Some(mut tree) = self.session.doc.zspheres.clone() else { return };
         let mirror_to = |tree: &mut zsphere::Tree, i: u32, m: Option<u32>| {
             if let Some(m) = m {
                 let z = tree.spheres[i as usize];
@@ -3120,8 +3066,8 @@ impl App {
     /// The ZSphere drag ends as one undo step.
     fn end_zsphere(&mut self) {
         if let Some(drag) = self.zs_drag.take() {
-            self.history.push(UndoStep::Replace(Box::new(drag.before)));
-            self.history.name_last(drag.name);
+            self.session.history.push(UndoStep::Replace(Box::new(drag.before)));
+            self.session.history.name_last(drag.name);
         }
     }
 
@@ -3131,18 +3077,18 @@ impl App {
             return;
         }
         let tree = zsphere::Tree::default();
-        let budget = self.doc.budget;
+        let budget = self.session.doc.budget;
         self.park_active();
         let mut doc = Multires::new(tree.display(), budget);
         doc.zspheres = Some(tree);
-        self.doc = doc;
+        self.session.doc = doc;
         let id = self.new_tool_id();
         let name = format!("ZSphere {id}");
-        self.subtools.push(SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None, boolean: Default::default(), id, name: name.clone(), visible: true, bounds: self.doc.bounds(), wedge: false, parked: None });
-        self.active_tool = self.subtools.len() - 1;
+        self.session.subtools.push(SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None, boolean: Default::default(), id, name: name.clone(), visible: true, bounds: self.session.doc.bounds(), wedge: false, parked: None });
+        self.session.active_tool = self.session.subtools.len() - 1;
         self.zs_selected = 0;
         // It starts at the origin, where the model usually is: the others are hidden.
-        let hidden = self.subtools.iter_mut().rev().skip(1).filter(|t| t.visible).map(|t| t.visible = false).count();
+        let hidden = self.session.subtools.iter_mut().rev().skip(1).filter(|t| t.visible).map(|t| t.visible = false).count();
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
@@ -3156,7 +3102,7 @@ impl App {
 
     /// Tool › ZSphere › Make Adaptive Skin: the skin as a new subtool, the ZSpheres kept.
     fn make_adaptive_skin(&mut self) {
-        let Some(tree) = self.doc.zspheres.clone() else { return };
+        let Some(tree) = self.session.doc.zspheres.clone() else { return };
         if self.busy() {
             return;
         }
@@ -3168,14 +3114,14 @@ impl App {
                 return;
             }
         };
-        let source = self.subtools[self.active_tool].name.clone();
-        let budget = self.doc.budget;
+        let source = self.session.subtools[self.session.active_tool].name.clone();
+        let budget = self.session.doc.budget;
         self.park_active();
-        self.doc = Multires::new(skin, budget);
+        self.session.doc = Multires::new(skin, budget);
         let id = self.new_tool_id();
         let name = format!("Skin_{source}");
-        self.subtools.push(SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None, boolean: Default::default(), id, name: name.clone(), visible: true, bounds: self.doc.bounds(), wedge: false, parked: None });
-        self.active_tool = self.subtools.len() - 1;
+        self.session.subtools.push(SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None, boolean: Default::default(), id, name: name.clone(), visible: true, bounds: self.session.doc.bounds(), wedge: false, parked: None });
+        self.session.active_tool = self.session.subtools.len() - 1;
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
@@ -3187,7 +3133,7 @@ impl App {
     /// Tool › ZSphere › Roundness: the sphere last touched (and its mirror) takes the
     /// section's value; one undo step once the slider rests.
     fn zsphere_roundness(&mut self, value: Option<f32>) {
-        let Some(mut tree) = self.doc.zspheres.clone() else {
+        let Some(mut tree) = self.session.doc.zspheres.clone() else {
             self.zs_round_before = None;
             return;
         };
@@ -3195,7 +3141,7 @@ impl App {
         match value {
             Some(v) if (tree.spheres[i as usize].roundness - v).abs() > 1e-4 => {
                 if self.zs_round_before.is_none() {
-                    self.zs_round_before = Some(self.doc.pack_copy());
+                    self.zs_round_before = Some(self.session.doc.pack_copy());
                 }
                 let mirror = if self.workspace.symmetry { tree.mirror_of(i) } else { None };
                 for k in std::iter::once(i).chain(mirror) {
@@ -3205,8 +3151,8 @@ impl App {
             }
             _ => {
                 if let Some(before) = self.zs_round_before.take() {
-                    self.history.push(UndoStep::Replace(Box::new(before)));
-                    self.history.name_last("ZSphere Roundness");
+                    self.session.history.push(UndoStep::Replace(Box::new(before)));
+                    self.session.history.name_last("ZSphere Roundness");
                 }
             }
         }
@@ -3220,7 +3166,7 @@ impl App {
         let w = &self.workspace;
         let axis = if w.symmetry || !(w.symmetry_y || w.symmetry_z) { 0 } else if w.symmetry_y { 1 } else { 2 };
         let t = Instant::now();
-        match deform::smart_resym(self.doc.mesh(), axis, w.resym_from_negative) {
+        match deform::smart_resym(self.session.doc.mesh(), axis, w.resym_from_negative) {
             Some(new) => {
                 self.reshape_shown("Smart ReSym", &new);
                 self.status = format!("Smart ReSym across {} in {:.0} ms", ["X", "Y", "Z"][axis], t.elapsed().as_secs_f32() * 1000.0);
@@ -3234,12 +3180,12 @@ impl App {
     /// taken in ms (the GPU copy of the shown level is re-uploaded by the next frame).
     fn apply_transform(&mut self, map: Affine) -> f32 {
         let t = Instant::now();
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         let hidden = !mesh.shown.is_empty();
         if hidden || mesh.mask.iter().any(|&m| m > 0) {
             // ZBrush: masked vertices stay; partly masked ones move part of the way. So do
             // the vertices of hidden polygons only: Transpose moves what is shown.
-            let level = self.doc.active();
+            let level = self.session.doc.active();
             let mask: Vec<u8> = if hidden {
                 (0..mesh.vertex_count())
                     .into_par_iter()
@@ -3248,24 +3194,24 @@ impl App {
             } else {
                 mesh.mask.clone()
             };
-            self.doc.transform_masked(&map, level, &mask);
-            self.history.push(UndoStep::MaskedTransform {
+            self.session.doc.transform_masked(&map, level, &mask);
+            self.session.history.push(UndoStep::MaskedTransform {
                 map: map.inverse(),
                 level,
                 mask,
             });
-            self.subtools[self.active_tool].bounds = self.doc.bounds();
+            self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
             let ms = t.elapsed().as_secs_f32() * 1000.0;
             self.update_hover();
             return ms;
         }
-        self.transform_doc(&map, |app| app.doc.transform(&map));
+        self.transform_doc(&map, |app| app.session.doc.transform(&map));
         // Guides ride along with the whole subtool.
-        for g in &mut self.subtools[self.active_tool].guides {
+        for g in &mut self.session.subtools[self.session.active_tool].guides {
             g.apply_affine(&map);
         }
         // History entries hold what undoes them: the inverse map.
-        self.history.push(UndoStep::Transform(map.inverse()));
+        self.session.history.push(UndoStep::Transform(map.inverse()));
         let ms = t.elapsed().as_secs_f32() * 1000.0;
         self.update_hover();
         ms
@@ -3275,7 +3221,7 @@ impl App {
         let t = Instant::now();
         self.apply_transform(map);
         for i in self.drawn_parked().into_iter().map(|(_, i)| i) {
-            let tool = &mut self.subtools[i];
+            let tool = &mut self.session.subtools[i];
             if !tool.transpose_selected {
                 continue;
             }
@@ -3311,7 +3257,7 @@ impl App {
     /// mapped in place rather than uploaded again (184 MB at 15M vertices).
     fn transform_doc(&mut self, map: &Affine, f: impl FnOnce(&mut Self)) {
         let clean = self
-            .doc
+            .session.doc
             .mesh()
             .chunks
             .iter()
@@ -3319,19 +3265,19 @@ impl App {
         f(self);
         if let Some(gfx) = self.gfx.as_mut() {
             if clean {
-                gfx.transform_level(self.doc.mesh_mut(), map);
+                gfx.transform_level(self.session.doc.mesh_mut(), map);
             } else {
                 gfx.rescale_normals(map.area_factor());
             }
         }
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
     }
 
     /// Symmetry is centered on the entire active SubTool, including hidden pieces.
     fn sculpt_symmetry(&self) -> symmetry::Symmetry {
         let mut settings = self.workspace.sym();
         if settings.is_on() {
-            settings.center = self.doc.bounds().center();
+            settings.center = self.session.doc.bounds().center();
         }
         settings
     }
@@ -3510,7 +3456,7 @@ impl App {
                 if map.is_identity() {
                     return None;
                 }
-                let id = self.subtools[self.active_tool].id;
+                let id = self.session.subtools[self.session.active_tool].id;
                 if alone {
                     self.gizmo_place = Some((id, place.mapped(&map)));
                     self.status = "Gizmo moved".into();
@@ -3558,9 +3504,9 @@ impl App {
     /// Where Gizmo 3D stands: where it was put for the active subtool, else its centre.
     fn gizmo_place(&self) -> gizmo::Place {
         match self.gizmo_place {
-            Some((id, place)) if id == self.subtools[self.active_tool].id => place,
+            Some((id, place)) if id == self.session.subtools[self.session.active_tool].id => place,
             _ => {
-                let b = self.doc.bounds();
+                let b = self.session.doc.bounds();
                 gizmo::Place::at((b.min + b.max) * 0.5)
             }
         }
@@ -3579,7 +3525,7 @@ impl App {
             self.workspace.notify("Gizmo reset: subtool centre, world axes".to_string());
             return;
         }
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         let free = |v: usize| mesh.mask.get(v).is_none_or(|&m| m < 128) && mesh.shown.get(v).is_none_or(|&s| s != 0);
         let (sum, n) = (0..mesh.vertex_count()).filter(|&v| free(v)).fold((Vec3::ZERO, 0usize), |(s, n), v| (s + mesh.positions[v], n + 1));
         if n == 0 {
@@ -3587,7 +3533,7 @@ impl App {
             return;
         }
         let place = gizmo::Place { centre: sum / n as f32, rotation: self.gizmo_place().rotation };
-        self.gizmo_place = Some((self.subtools[self.active_tool].id, place));
+        self.gizmo_place = Some((self.session.subtools[self.session.active_tool].id, place));
         self.workspace.notify("Gizmo at the unmasked centre".to_string());
     }
 
@@ -3603,7 +3549,7 @@ impl App {
                 let (o, d) = self.cursor_ray();
                 if let Some(hit) = self.mesh().raycast(o, d) {
                     let normal = if hit.normal.dot(d) > 0.0 { -hit.normal } else { hit.normal };
-                    self.gizmo_place = Some((self.subtools[self.active_tool].id, gizmo::Place::on_surface(hit.point, normal)));
+                    self.gizmo_place = Some((self.session.subtools[self.session.active_tool].id, gizmo::Place::on_surface(hit.point, normal)));
                     self.status = "Gizmo put on the surface".into();
                     return true;
                 }
@@ -3619,7 +3565,7 @@ impl App {
     /// same way): the polygons, the edge (and the loop Insert would cut or Delete would
     /// take), or the point.
     fn paint_zmodel(&self, ctx: &egui::Context) {
-        if !self.brush.kind.is_zmodeler() || self.workspace.mode != Mode::Draw {
+        if !self.session.brush.kind.is_zmodeler() || self.workspace.mode != Mode::Draw {
             return;
         }
         // Transpose's gizmo, where it is aimed; during a handle drag, carried along.
@@ -3859,10 +3805,10 @@ impl App {
         if self.workspace.solo {
             return Vec::new();
         }
-        self.subtools
+        self.session.subtools
             .iter()
             .enumerate()
-            .filter(|(i, t)| *i != self.active_tool && t.visible)
+            .filter(|(i, t)| *i != self.session.active_tool && t.visible)
             .map(|(i, t)| (t.id, i))
             .collect()
     }
@@ -3871,8 +3817,8 @@ impl App {
     /// Returns (subtool, operand slot) for every drawn subtool; empty when the viewport
     /// draws everything as it is (Live Boolean off, Solo, or nothing but Add).
     fn update_live_boolean(&mut self) -> Vec<(usize, usize)> {
-        let operands: Vec<usize> = (0..self.subtools.len()).filter(|&i| i == self.active_tool || self.subtools[i].visible).collect();
-        let wanted = self.workspace.live_boolean && !self.workspace.solo && operands.iter().any(|&i| self.subtools[i].boolean != boolean::BoolOp::Add);
+        let operands: Vec<usize> = (0..self.session.subtools.len()).filter(|&i| i == self.session.active_tool || self.session.subtools[i].visible).collect();
+        let wanted = self.workspace.live_boolean && !self.workspace.solo && operands.iter().any(|&i| self.session.subtools[i].boolean != boolean::BoolOp::Add);
         if !wanted || operands.len() > render::BOOL_MAX {
             if wanted && !self.bool_refused {
                 self.bool_refused = true;
@@ -3885,17 +3831,17 @@ impl App {
         }
         self.bool_refused = false;
         // The active subtool's version: its stack and every edit to it.
-        let active_id = self.subtools[self.active_tool].id;
-        let version = self.doc.generation.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.history.edits() ^ (self.doc.active() as u64) << 56;
+        let active_id = self.session.subtools[self.session.active_tool].id;
+        let version = self.session.doc.generation.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.session.history.edits() ^ (self.session.doc.active() as u64) << 56;
         let stale = self.bool_volumes.get(&active_id).is_none_or(|(v, _)| *v != version);
         // Not while a stroke or drag is under way: the old volume stands in until it ends.
         if stale && (!self.busy() || !self.bool_volumes.contains_key(&active_id)) {
-            let vol = wedge::distance_volume(self.doc.mesh(), render::BOOL_VOLUME);
+            let vol = wedge::distance_volume(self.session.doc.mesh(), render::BOOL_VOLUME);
             self.bool_volumes.insert(active_id, (version, vol));
         }
         for &i in &operands {
-            let tool = &self.subtools[i];
-            if i == self.active_tool || self.bool_volumes.contains_key(&tool.id) {
+            let tool = &self.session.subtools[i];
+            if i == self.session.active_tool || self.bool_volumes.contains_key(&tool.id) {
                 continue;
             }
             // A parked subtool never seen: its shown level, once.
@@ -3909,9 +3855,9 @@ impl App {
         let mut slots = Vec::new();
         let mut active_slot = None;
         for &i in &operands {
-            let tool = &self.subtools[i];
+            let tool = &self.session.subtools[i];
             if let Some((v, vol)) = self.bool_volumes.get(&tool.id) {
-                if i == self.active_tool {
+                if i == self.session.active_tool {
                     active_slot = Some(list.len());
                 }
                 slots.push((i, list.len()));
@@ -3928,18 +3874,18 @@ impl App {
     fn model_bounds(&self) -> Aabb {
         self.drawn_parked()
             .iter()
-            .fold(self.doc.bounds(), |b, &(_, i)| subtool::union(b, self.subtools[i].bounds))
+            .fold(self.session.doc.bounds(), |b, &(_, i)| subtool::union(b, self.session.subtools[i].bounds))
     }
 
     /// The floor meets the lowest visible point of the model, including a live transform.
     fn floor_y(&mut self, preview: &Affine) -> f32 {
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         let mut low = self.gfx.as_ref().and_then(|gfx| gfx.dynamic_floor_y(preview))
-            .or_else(|| self.stroke.as_mut().and_then(|stroke| stroke.gpu_grab_floor_y(mesh)))
+            .or_else(|| self.session.stroke.as_mut().and_then(|stroke| stroke.gpu_grab_floor_y(mesh)))
             .unwrap_or_else(|| mesh.floor_y(preview));
         let multi = matches!(self.transpose, Some(TransposeDrag::Gizmo { alone: false, .. }));
         for (_, i) in self.drawn_parked() {
-            let tool = &self.subtools[i];
+            let tool = &self.session.subtools[i];
             let parked = tool.parked.as_ref().unwrap();
             if parked.stand_in_vertices == 0 {
                 continue;
@@ -3972,24 +3918,24 @@ impl App {
     /// Every subtool as `(name, visible, packed)` for a project file, with the active one
     /// packed as a copy so it is not disturbed.
     fn with_project_tools<T>(&self, f: impl FnOnce(&[(&str, bool, &multires::Packed)], &[project::Extras]) -> T) -> T {
-        let active = self.doc.pack_copy();
+        let active = self.session.doc.pack_copy();
         let extras: Vec<project::Extras> = self
-            .subtools
+            .session.subtools
             .iter()
             .map(|t| project::Extras {
                 folder: &t.folder,
                 sets: &t.sets,
                 layers: Some(match &t.parked {
                     Some(p) => &p.layers,
-                    None => &self.doc.layers,
+                    None => &self.session.doc.layers,
                 }),
-                morph: self.morph_targets.get(&t.id).map(|(level, pts)| (*level, pts.as_slice())),
+                morph: self.session.morph_targets.get(&t.id).map(|(level, pts)| (*level, pts.as_slice())),
                 boolean: t.boolean,
                 dynamic: t.dynamic,
             })
             .collect();
         let tools: Vec<(&str, bool, &multires::Packed)> = self
-            .subtools
+            .session.subtools
             .iter()
             .enumerate()
             .map(|(i, t)| {
@@ -3997,7 +3943,7 @@ impl App {
                     Some(p) => &p.packed,
                     None => &active,
                 };
-                (t.name.as_str(), t.visible || i == self.active_tool, packed)
+                (t.name.as_str(), t.visible || i == self.session.active_tool, packed)
             })
             .collect();
         f(&tools, &extras)
@@ -4018,7 +3964,7 @@ impl App {
 
     /// The whole model as project bytes, in memory (tests and the self-test).
     fn project_bytes(&self) -> Vec<u8> {
-        self.with_project_tools(|tools, extras| project::write_with(Vec::new(), tools, extras, self.active_tool))
+        self.with_project_tools(|tools, extras| project::write_with(Vec::new(), tools, extras, self.session.active_tool))
             .expect("writing to memory")
     }
 
@@ -4089,7 +4035,7 @@ impl App {
         }
         let file_of = |path: &str| Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned());
         let project_stem = Path::new(&self.project_path).file_stem().map_or_else(|| "untitled".into(), |s| s.to_string_lossy().into_owned());
-        let tool = self.subtools[self.active_tool].name.clone();
+        let tool = self.session.subtools[self.session.active_tool].name.clone();
         let (near, name) = match ask {
             Ask::OpenProject => (&self.project_path, String::new()),
             Ask::SaveProject => (&self.project_path, file_of(&self.project_path).unwrap_or_else(|| "untitled.klay".into())),
@@ -4202,14 +4148,14 @@ impl App {
         }
         let t = Instant::now();
         let path = self.project_path.clone();
-        self.doc.freeze_layers();
+        self.session.doc.freeze_layers();
         let pictures = self.pictures();
-        let result = self.with_project_tools(|tools, extras| project::save_pictures(Path::new(&path), tools, extras, self.active_tool, &pictures));
+        let result = self.with_project_tools(|tools, extras| project::save_pictures(Path::new(&path), tools, extras, self.session.active_tool, &pictures));
         self.project_has_file |= result.is_ok();
         self.status = match result {
             Ok(bytes) => format!(
                 "Saved {path}: {} subtools, {:.1} MB in {:.2} s",
-                self.subtools.len(),
+                self.session.subtools.len(),
                 bytes as f64 / 1e6,
                 t.elapsed().as_secs_f32()
             ),
@@ -4298,17 +4244,17 @@ impl App {
             return;
         }
         let t = Instant::now();
-        self.doc.freeze_layers();
+        self.session.doc.freeze_layers();
         let result = std::fs::create_dir_all(dir).and_then(|()| {
             let path = (1..=5)
                 .map(|n| dir.join(format!("QuickSave_{n}.klay")))
                 .min_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
                 .unwrap();
             let pictures = self.pictures();
-            self.with_project_tools(|tools, extras| project::save_pictures(&path, tools, extras, self.active_tool, &pictures)).map(|_| path)
+            self.with_project_tools(|tools, extras| project::save_pictures(&path, tools, extras, self.session.active_tool, &pictures)).map(|_| path)
         });
         self.last_quicksave = Instant::now();
-        self.quicksaved_at = (self.subtools[self.active_tool].id, self.history.edits());
+        self.quicksaved_at = (self.session.subtools[self.session.active_tool].id, self.session.history.edits());
         self.status = match result {
             Ok(path) => {
                 self.workspace.refresh_lightbox_quicksaves();
@@ -4325,7 +4271,7 @@ impl App {
     fn quicksave_when_due(&mut self) {
         let ws = &self.workspace;
         let due = ws.quicksave && self.last_quicksave.elapsed().as_secs_f32() >= ws.quicksave_minutes * 60.0;
-        let changed = self.quicksaved_at != (self.subtools[self.active_tool].id, self.history.edits()) && self.history.edits() > 0;
+        let changed = self.quicksaved_at != (self.session.subtools[self.session.active_tool].id, self.session.history.edits()) && self.session.history.edits() > 0;
         if due && changed && self.last_input.elapsed().as_secs_f32() > 3.0 && !self.busy() && !self.automated {
             self.quicksave();
         }
@@ -4339,21 +4285,21 @@ impl App {
         }
         let t = Instant::now();
         let path = self.subtool_path.clone();
-        let name = self.subtools[self.active_tool].name.clone();
-        let packed = self.doc.pack_copy();
-        self.doc.freeze_layers();
+        let name = self.session.subtools[self.session.active_tool].name.clone();
+        let packed = self.session.doc.pack_copy();
+        self.session.doc.freeze_layers();
         let extras = [project::Extras {
-            folder: &self.subtools[self.active_tool].folder,
-            sets: &self.subtools[self.active_tool].sets,
-            layers: Some(&self.doc.layers),
-            morph: self.morph_targets.get(&self.subtools[self.active_tool].id).map(|(l, p)| (*l, p.as_slice())),
-            boolean: self.subtools[self.active_tool].boolean,
-            dynamic: self.subtools[self.active_tool].dynamic,
+            folder: &self.session.subtools[self.session.active_tool].folder,
+            sets: &self.session.subtools[self.session.active_tool].sets,
+            layers: Some(&self.session.doc.layers),
+            morph: self.session.morph_targets.get(&self.session.subtools[self.session.active_tool].id).map(|(l, p)| (*l, p.as_slice())),
+            boolean: self.session.subtools[self.session.active_tool].boolean,
+            dynamic: self.session.subtools[self.session.active_tool].dynamic,
         }];
         self.status = match project::save_with(Path::new(&path), &[(name.as_str(), true, &packed)], &extras, 0) {
             Ok(bytes) => format!(
                 "Saved subtool {name} to {path}: {} levels, {:.1} MB in {:.2} s",
-                self.doc.count(),
+                self.session.doc.count(),
                 bytes as f64 / 1e6,
                 t.elapsed().as_secs_f32()
             ),
@@ -4394,9 +4340,9 @@ impl App {
                     tool.folder = folder;
                     tool.sets = sets;
                     if let Some(m) = morph {
-                        self.morph_targets.insert(tool.id, m);
+                        self.session.morph_targets.insert(tool.id, m);
                     }
-                    self.subtools.push(tool);
+                    self.session.subtools.push(tool);
                 }
                 format!("Loaded {count} subtool{} from {path} in {:.2} s", if count == 1 { "" } else { "s" }, t.elapsed().as_secs_f32())
             }
@@ -4423,11 +4369,11 @@ impl App {
         let mut groups: Vec<u16> = Vec::new();
         let mut origin: Vec<(u64, u32)> = Vec::new();
         let mut sources: Vec<(u64, bool, usize)> = Vec::new();
-        for i in 0..self.subtools.len() {
-            let t = &self.subtools[i];
-            let base: Option<(Vec<Vec3>, Vec<u32>)> = if i == self.active_tool {
-                (self.doc.zspheres.is_none()).then(|| {
-                    let b = self.doc.base_mesh();
+        for i in 0..self.session.subtools.len() {
+            let t = &self.session.subtools[i];
+            let base: Option<(Vec<Vec3>, Vec<u32>)> = if i == self.session.active_tool {
+                (self.session.doc.zspheres.is_none()).then(|| {
+                    let b = self.session.doc.base_mesh();
                     (b.positions.clone(), b.indices.clone())
                 })
             } else {
@@ -4455,17 +4401,17 @@ impl App {
         for (old, &new) in remap.iter().enumerate() {
             by_vertex[new as usize] = origin[old];
         }
-        let budget = self.doc.budget;
+        let budget = self.session.doc.budget;
         self.park_active();
-        for tool in &mut self.subtools {
+        for tool in &mut self.session.subtools {
             if sources.iter().any(|s| s.0 == tool.id) {
                 tool.visible = false;
             }
         }
-        self.doc = Multires::new(mesh, budget);
-        self.history = History::new(32);
+        self.session.doc = Multires::new(mesh, budget);
+        self.session.history = History::new(32);
         let id = self.new_tool_id();
-        self.subtools.push(SubTool {
+        self.session.subtools.push(SubTool {
             folder: String::new(),
             transpose_selected: false,
             sets: Vec::new(),
@@ -4475,11 +4421,11 @@ impl App {
             id,
             name: "TPoseMesh".into(),
             visible: true,
-            bounds: self.doc.bounds(),
+            bounds: self.session.doc.bounds(),
             wedge: false,
             parked: None,
         });
-        self.active_tool = self.subtools.len() - 1;
+        self.session.active_tool = self.session.subtools.len() - 1;
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
@@ -4498,7 +4444,7 @@ impl App {
     fn tpose_forget(&mut self) {
         let Some(tp) = self.tpose.take() else { return };
         for (id, visible, _) in tp.sources {
-            if let Some(t) = self.subtools.iter_mut().find(|t| t.id == id) {
+            if let Some(t) = self.session.subtools.iter_mut().find(|t| t.id == id) {
                 t.visible = visible || t.parked.is_none();
             }
         }
@@ -4516,18 +4462,18 @@ impl App {
             self.workspace.notify("TPose → SubT: make a TPoseMesh first");
             return;
         };
-        let Some(pi) = self.subtools.iter().position(|t| t.id == tp.proxy) else {
+        let Some(pi) = self.session.subtools.iter().position(|t| t.id == tp.proxy) else {
             self.tpose = Some(tp);
             self.tpose_forget();
             self.workspace.notify("TPose → SubT: the TPoseMesh is gone");
             return;
         };
-        if pi != self.active_tool {
+        if pi != self.session.active_tool {
             self.park_active();
             self.activate(pi);
         }
-        let base = self.doc.base_mesh();
-        if self.doc.count() != 1 || base.vertex_count() != tp.origin.len() {
+        let base = self.session.doc.base_mesh();
+        if self.session.doc.count() != 1 || base.vertex_count() != tp.origin.len() {
             self.tpose = Some(tp);
             self.workspace.notify("TPose → SubT: the TPoseMesh's polygons changed · pose it with Transpose, the Gizmo and the Move brushes only");
             return;
@@ -4539,39 +4485,39 @@ impl App {
         }
         let mut done = 0;
         for &(id, _, _) in &tp.sources {
-            let Some(i) = self.subtools.iter().position(|t| t.id == id) else { continue };
+            let Some(i) = self.session.subtools.iter().position(|t| t.id == id) else { continue };
             let new = &moved[&id];
-            if i != self.active_tool {
+            if i != self.session.active_tool {
                 self.park_active();
                 self.activate(i);
             }
-            let shown = self.doc.active();
-            self.doc.set_active(0);
-            if self.doc.mesh().vertex_count() != new.len() {
-                self.doc.set_active(shown);
-                log::warn!("TPose → SubT: {} changed its lowest level, skipped", self.subtools[i].name);
+            let shown = self.session.doc.active();
+            self.session.doc.set_active(0);
+            if self.session.doc.mesh().vertex_count() != new.len() {
+                self.session.doc.set_active(shown);
+                log::warn!("TPose → SubT: {} changed its lowest level, skipped", self.session.subtools[i].name);
                 continue;
             }
             self.reshape_shown("TPose → SubT", new);
-            self.doc.set_active(shown);
+            self.session.doc.set_active(shown);
             if let Some(gfx) = self.gfx.as_mut() {
                 gfx.clear_levels();
             }
             self.show_active_level();
-            self.subtools[i].bounds = self.doc.bounds();
+            self.session.subtools[i].bounds = self.session.doc.bounds();
             done += 1;
         }
         // The TPoseMesh goes (it is parked now, unless no source took the pose).
-        if self.active_tool == pi {
+        if self.session.active_tool == pi {
             self.tpose = Some(tp);
             self.delete_subtool();
         } else {
-            let removed = self.subtools.remove(pi);
+            let removed = self.session.subtools.remove(pi);
             if let Some(gfx) = self.gfx.as_mut() {
                 gfx.drop_stand_in(removed.id);
             }
-            if self.active_tool > pi {
-                self.active_tool -= 1;
+            if self.session.active_tool > pi {
+                self.session.active_tool -= 1;
             }
             self.tpose = Some(tp);
             self.tpose_forget();
@@ -4613,11 +4559,8 @@ impl App {
         }
     }
 
-    /// The active subtool's Morph Target when it fits the shown level (stored there, same
-    /// vertex count): what the Morph brush brushes toward.
     fn morph_target(&self) -> Option<std::sync::Arc<Vec<Vec3>>> {
-        let (level, t) = self.morph_targets.get(&self.subtools[self.active_tool].id)?;
-        (*level == self.doc.active() && t.len() == self.doc.mesh().vertex_count()).then(|| t.clone())
+        self.session.morph_target()
     }
 
     /// Mesh › Layers (ZBrush: Tool › Layers). Every change is one undo step; the layers
@@ -4626,12 +4569,12 @@ impl App {
         if self.busy() {
             return;
         }
-        if self.doc.active() != self.doc.top() {
+        if self.session.doc.active() != self.session.doc.top() {
             self.workspace.notify("Layers work at the highest subdivision level · D or the SDiv slider");
             return;
         }
-        self.doc.freeze_layers();
-        let current = self.doc.layers.clone();
+        self.session.doc.freeze_layers();
+        let current = self.session.doc.layers.clone();
         let mut target = current.clone();
         let count = target.list.len();
         let valid = |i: usize| i < count;
@@ -4646,7 +4589,7 @@ impl App {
         };
         let (reshape, name) = match op {
             LayerOp::New => {
-                let n = self.doc.mesh().vertex_count();
+                let n = self.session.doc.mesh().vertex_count();
                 let number = (1..).find(|k| !target.list.iter().any(|l| l.name == format!("Layer {k}"))).unwrap();
                 target.list.push(layers::SculptLayer { name: format!("Layer {number}"), delta: vec![Vec3::ZERO; n], intensity: 1.0, visible: true, paint: Vec::new(), mask: Vec::new() });
                 target.rec = Some((target.list.len() - 1, layers::Recording::default()));
@@ -4674,41 +4617,41 @@ impl App {
                 (true, "Show / hide layer")
             }
             LayerOp::Intensity(i, v) if valid(i) => {
-                self.doc.set_layer_intensity(i, v.clamp(-1.0, 2.0));
+                self.session.doc.set_layer_intensity(i, v.clamp(-1.0, 2.0));
                 self.show_active_level();
                 return;
             }
             LayerOp::IntensityDone(i, start) if valid(i) => {
-                if (self.doc.layers.list[i].intensity - start).abs() > 1e-6 {
-                    self.history.push(UndoStep::LayerIntensity { index: i, intensity: start });
+                if (self.session.doc.layers.list[i].intensity - start).abs() > 1e-6 {
+                    self.session.history.push(UndoStep::LayerIntensity { index: i, intensity: start });
                 }
                 return;
             }
             _ => return,
         };
-        let old = self.doc.swap_layers(target, reshape);
-        self.history.push(UndoStep::Layers { state: Box::new(old), reshape });
-        self.history.name_last(name);
+        let old = self.session.doc.swap_layers(target, reshape);
+        self.session.history.push(UndoStep::Layers { state: Box::new(old), reshape });
+        self.session.history.name_last(name);
         let selected = &mut self.workspace.layer_selected;
-        *selected = (*selected).min(self.doc.layers.list.len().saturating_sub(1));
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        *selected = (*selected).min(self.session.doc.layers.list.len().saturating_sub(1));
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
         self.show_active_level();
     }
 
     fn save_selection_set(&mut self, name: String) {
         let name: String = name.trim().chars().take(80).collect();
         if name.is_empty() || self.busy() { return; }
-        let tool = &mut self.subtools[self.active_tool];
-        let mesh = self.doc.mesh();
+        let tool = &mut self.session.subtools[self.session.active_tool];
+        let mesh = self.session.doc.mesh();
         let set = selection_set::Set {
             name,
-            level: self.doc.active(),
+            level: self.session.doc.active(),
             topology: selection_set::topology(&mesh.indices, mesh.vertex_count()),
             mask: mesh.mask.clone(),
             groups: mesh.groups.clone(),
-            uvs: self.doc.uvs().to_vec(),
-            uv_mapped: self.doc.obj_layout.mapped.clone(),
-            morph: self.morph_targets.get(&tool.id).map(|(l, p)| (*l, p.as_ref().clone())),
+            uvs: self.session.doc.uvs().to_vec(),
+            uv_mapped: self.session.doc.obj_layout.mapped.clone(),
+            morph: self.session.morph_targets.get(&tool.id).map(|(l, p)| (*l, p.as_ref().clone())),
         };
         if let Some(old) = tool.sets.iter_mut().find(|s| s.name == set.name) {
             *old = set;
@@ -4722,37 +4665,37 @@ impl App {
     fn restore_selection_set(&mut self, index: usize, channel: selection_set::Channel) {
         use selection_set::Channel;
         if self.busy() { return; }
-        let tool = &self.subtools[self.active_tool];
+        let tool = &self.session.subtools[self.session.active_tool];
         let Some(set) = tool.sets.get(index) else { return };
-        let level = self.doc.active();
-        let mesh = self.doc.mesh();
+        let level = self.session.doc.active();
+        let mesh = self.session.doc.mesh();
         if set.level != level || set.topology != selection_set::topology(&mesh.indices, mesh.vertex_count()) {
             self.workspace.notify(format!("Selection set requires its original topology at SDiv {0}", set.level + 1));
             return;
         }
         match channel {
             Channel::Mask if set.mask.is_empty() || set.mask.len() == mesh.vertex_count() => {
-                let old = mask::replace(self.doc.mesh_mut(), set.mask.clone());
-                self.history.push(UndoStep::Mask { level, data: MaskData::Whole(old) });
-                self.history.name_last("Restore mask set");
+                let old = mask::replace(self.session.doc.mesh_mut(), set.mask.clone());
+                self.session.history.push(UndoStep::Mask { level, data: MaskData::Whole(old) });
+                self.session.history.name_last("Restore mask set");
             }
             Channel::Groups if set.groups.is_empty() || set.groups.len() == mesh.triangle_count() => {
                 self.apply_groups(set.groups.clone(), "Restore selection set");
             }
-            Channel::Uvs if set.uvs.is_empty() || set.uvs.len() == self.doc.base_mesh().triangle_count() => {
-                let old = self.doc.swap_uv_state((set.uvs.clone(), set.uv_mapped.clone()));
-                self.history.push(UndoStep::Uvs(old));
-                self.history.name_last("Restore UV set");
+            Channel::Uvs if set.uvs.is_empty() || set.uvs.len() == self.session.doc.base_mesh().triangle_count() => {
+                let old = self.session.doc.swap_uv_state((set.uvs.clone(), set.uv_mapped.clone()));
+                self.session.history.push(UndoStep::Uvs(old));
+                self.session.history.name_last("Restore UV set");
             }
             Channel::Morph => {
                 if let Some((l, p)) = &set.morph {
-                    if self.doc.vertex_counts().get(*l) != Some(&p.len()) {
+                    if self.session.doc.vertex_counts().get(*l) != Some(&p.len()) {
                         self.workspace.notify("Morph target does not fit the subdivision stack");
                         return;
                     }
-                    self.morph_targets.insert(tool.id, (*l, std::sync::Arc::new(p.clone())));
+                    self.session.morph_targets.insert(tool.id, (*l, std::sync::Arc::new(p.clone())));
                 } else {
-                    self.morph_targets.remove(&tool.id);
+                    self.session.morph_targets.remove(&tool.id);
                 }
             }
             _ => self.workspace.notify("Selection set does not fit this mesh"),
@@ -4761,9 +4704,9 @@ impl App {
 
     /// Mesh › Morph Target › StoreMT: keep the shown level's shape (ZBrush: StoreMT).
     fn store_morph_target(&mut self) {
-        let id = self.subtools[self.active_tool].id;
-        let level = self.doc.active();
-        self.morph_targets.insert(id, (level, std::sync::Arc::new(self.doc.mesh().positions.clone())));
+        let id = self.session.subtools[self.session.active_tool].id;
+        let level = self.session.doc.active();
+        self.session.morph_targets.insert(id, (level, std::sync::Arc::new(self.session.doc.mesh().positions.clone())));
         self.workspace.notify(format!("Morph Target stored at level {}", level + 1));
     }
 
@@ -4776,17 +4719,17 @@ impl App {
             self.workspace.notify("No Morph Target for this level · StoreMT first");
             return;
         };
-        let id = self.subtools[self.active_tool].id;
-        let level = self.doc.active();
-        let mesh = self.doc.mesh_mut();
+        let id = self.session.subtools[self.session.active_tool].id;
+        let level = self.session.doc.active();
+        let mesh = self.session.doc.mesh_mut();
         let all: Vec<u32> = (0..mesh.chunks.len() as u32).collect();
         let mut stroke = Stroke::begin(false, false, false);
         stroke.snapshot_now(mesh, &all);
         let now = std::mem::replace(&mut mesh.positions, (*target).clone());
         mesh.finish_edit(&all);
-        self.morph_targets.insert(id, (level, std::sync::Arc::new(now)));
+        self.session.morph_targets.insert(id, (level, std::sync::Arc::new(now)));
         self.commit_stroke_named(stroke, level, "Switch MT");
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
         self.update_hover();
         self.workspace.notify("Switched with the Morph Target");
     }
@@ -4797,7 +4740,7 @@ impl App {
             return;
         }
         let t = Instant::now();
-        let budget = self.doc.budget;
+        let budget = self.session.doc.budget;
         let z_up = self.workspace.layout.print.z_up;
         let fit = self.workspace.import_fit;
         // Prepare the full file before editing the document, including mesh partitioning.
@@ -4827,12 +4770,12 @@ impl App {
         self.park_active();
         for (name, doc) in docs {
             let tool = self.parked_subtool(name, true, doc);
-            self.subtools.push(tool);
+            self.session.subtools.push(tool);
         }
-        self.doc = doc;
+        self.session.doc = doc;
         let id = self.new_tool_id();
-        self.subtools.push(SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None, boolean: Default::default(), id, name: name.clone(), visible: true, bounds: self.doc.bounds(), wedge: false, parked: None });
-        self.active_tool = self.subtools.len() - 1;
+        self.session.subtools.push(SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None, boolean: Default::default(), id, name: name.clone(), visible: true, bounds: self.session.doc.bounds(), wedge: false, parked: None });
+        self.session.active_tool = self.session.subtools.len() - 1;
         self.show_active_level();
         self.frame_camera();
         let label = if count == 1 { name } else { format!("{count} SubTools") };
@@ -4852,15 +4795,15 @@ impl App {
         if !self.geo_free("Update from OBJ") {
             return;
         }
-        if !self.doc.layers.list.is_empty() || self.doc.frozen.is_some() || self.doc.zspheres.is_some() {
+        if !self.session.doc.layers.list.is_empty() || self.session.doc.frozen.is_some() || self.session.doc.zspheres.is_some() {
             self.workspace.notify("Update from OBJ requires a mesh with baked layers and no frozen levels");
             return;
         }
         let path = path.to_path_buf();
-        let top = self.doc.top();
-        self.doc.sync_to(top);
-        let old = self.doc.pack_copy();
-        let budget = self.doc.budget;
+        let top = self.session.doc.top();
+        self.session.doc.sync_to(top);
+        let old = self.session.doc.pack_copy();
+        let budget = self.session.doc.budget;
         let settings = self.workspace.project;
         self.start_geo("Update from OBJ", false, move || {
             let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -4902,13 +4845,13 @@ impl App {
     fn export_subtool_obj(&mut self) {
         let t = Instant::now();
         let path = Path::new(&self.subtool_path).with_extension("obj");
-        let name = self.subtools[self.active_tool].name.clone();
+        let name = self.session.subtools[self.session.active_tool].name.clone();
         let result = (|| -> std::io::Result<()> {
             let file = std::fs::File::create(&path)?;
             let mut w = std::io::BufWriter::with_capacity(8 << 20, file);
             use std::io::Write;
             writeln!(w, "# Klay export: subtool {name}")?;
-            self.doc.write_obj(&mut w, &name, 0, 0)?;
+            self.session.doc.write_obj(&mut w, &name, 0, 0)?;
             w.flush()
         })();
         self.status = match result {
@@ -4942,7 +4885,7 @@ impl App {
                 self.project_has_file = !recovery;
                 self.status = format!(
                     "Opened {path}: {} subtools in {:.2} s",
-                    self.subtools.len(),
+                    self.session.subtools.len(),
                     t.elapsed().as_secs_f32()
                 );
             }
@@ -5001,7 +4944,7 @@ impl App {
             return Err(failure.unwrap_or_else(|| "no active subtool".into()));
         };
         if let Some(gfx) = self.gfx.as_mut() {
-            for t in &self.subtools {
+            for t in &self.session.subtools {
                 gfx.drop_stand_in(t.id);
             }
             gfx.clear_levels();
@@ -5009,14 +4952,14 @@ impl App {
         #[cfg(feature = "strata")]
         {self.strata=Default::default();}
         self.inca.forget_links();
-        self.subtools = staged;
+        self.session.subtools = staged;
         self.retopo_reference = None;
         self.retopo_cage = None;
         self.retopo_placing = false;
-        self.morph_targets = morphs.into_iter().collect();
-        self.active_tool = active;
-        self.doc = doc;
-        self.history = History::new(32);
+        self.session.morph_targets = morphs.into_iter().collect();
+        self.session.active_tool = active;
+        self.session.doc = doc;
+        self.session.history = History::new(32);
         self.take_pictures(pictures);
         self.show_active_level();
         self.frame_camera();
@@ -5029,7 +4972,7 @@ impl App {
             return;
         }
         if let Some(gfx) = self.gfx.as_mut() {
-            for t in &self.subtools {
+            for t in &self.session.subtools {
                 gfx.drop_stand_in(t.id);
             }
             gfx.clear_levels();
@@ -5037,24 +4980,24 @@ impl App {
         #[cfg(feature = "strata")]
         {self.strata=Default::default();}
         self.inca.forget_links();
-        let budget = self.doc.budget;
+        let budget = self.session.doc.budget;
         let (p, i, g) = self.primitive.build(1.0);
-        self.doc = Multires::new(SculptMesh::from_raw_paired(p, i, g), budget);
-        self.history = History::new(32);
+        self.session.doc = Multires::new(SculptMesh::from_raw_paired(p, i, g), budget);
+        self.session.history = History::new(32);
         let id = self.new_tool_id();
         self.retopo_reference = None;
         self.retopo_cage = None;
         self.retopo_placing = false;
-        self.subtools = vec![SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None,
+        self.session.subtools = vec![SubTool { folder: String::new(), transpose_selected: false, sets: Vec::new(), guides: Default::default(), dynamic: None,
             boolean: Default::default(),
             id,
             name: format!("{} {id}", self.primitive.kind.short()),
             visible: true,
-            bounds: self.doc.bounds(),
+            bounds: self.session.doc.bounds(),
             wedge: false,
             parked: None,
         }];
-        self.active_tool = 0;
+        self.session.active_tool = 0;
         self.project_path = "untitled.klay".to_string();
         self.project_has_file = false;
         self.show_active_level();
@@ -5072,12 +5015,12 @@ impl App {
             let file = std::fs::File::create(&path)?;
             let mut w = std::io::BufWriter::with_capacity(8 << 20, file);
             use std::io::Write;
-            writeln!(w, "# Klay export: {} subtools", self.subtools.len())?;
+            writeln!(w, "# Klay export: {} subtools", self.session.subtools.len())?;
             let (mut verts, mut count, mut uvs) = (0usize, 0usize, 0usize);
-            for (i, tool) in self.subtools.iter().enumerate() {
-                if i == self.active_tool {
-                    uvs += self.doc.write_obj(&mut w, &tool.name, verts, uvs)?;
-                    verts += self.doc.mesh().vertex_count();
+            for (i, tool) in self.session.subtools.iter().enumerate() {
+                if i == self.session.active_tool {
+                    uvs += self.session.doc.write_obj(&mut w, &tool.name, verts, uvs)?;
+                    verts += self.session.doc.mesh().vertex_count();
                 } else if let (true, Some(p)) = (tool.visible, &tool.parked) {
                     let doc = p.packed.clone().unpack();
                     uvs += doc.write_obj(&mut w, &tool.name, verts, uvs)?;
@@ -5112,9 +5055,9 @@ impl App {
         let stem = Path::new(&self.project_path).file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         let mut out = stl::BinaryWriter::new(buf, &format!("Klay {} {stem} (mm)", env!("CARGO_PKG_VERSION")), 0)?;
         let mut count = 0;
-        for (i, tool) in self.subtools.iter().enumerate() {
-            if i == self.active_tool {
-                let m = self.doc.mesh();
+        for (i, tool) in self.session.subtools.iter().enumerate() {
+            if i == self.session.active_tool {
+                let m = self.session.doc.mesh();
                 out.mesh(&m.positions, &m.indices, place)?;
             } else if let (true, Some(p)) = (tool.visible, &tool.parked) {
                 let doc = p.packed.clone().unpack();
@@ -5174,8 +5117,8 @@ impl App {
     fn write_gltf(&self, path: &Path, all: bool) -> std::io::Result<(gltf::Summary, Vec<String>)> {
         let opts = gltf::Options { scale: self.workspace.layout.print.scale / 1000.0, per_group: self.workspace.gltf_per_group };
         let mut docs: Vec<(usize, Option<Multires>)> = Vec::new();
-        for (i, tool) in self.subtools.iter().enumerate() {
-            if i == self.active_tool {
+        for (i, tool) in self.session.subtools.iter().enumerate() {
+            if i == self.session.active_tool {
                 docs.push((i, None));
             } else if let (true, true, Some(p)) = (all, tool.visible, &tool.parked) {
                 docs.push((i, Some(p.packed.clone().unpack())));
@@ -5185,8 +5128,8 @@ impl App {
         let nodes: Vec<gltf::Node> = docs
             .iter()
             .map(|(i, doc)| {
-                let tool = &self.subtools[*i];
-                let doc = doc.as_ref().unwrap_or(&self.doc);
+                let tool = &self.session.subtools[*i];
+                let doc = doc.as_ref().unwrap_or(&self.session.doc);
                 let mut node = gltf::Node::from_mesh(&tool.name, doc.mesh(), shown_uvs(doc));
                 let (normal, color, more) = self.baked_textures(tool.id, &tool.name);
                 notes.extend(more);
@@ -5265,8 +5208,8 @@ impl App {
     /// when nothing is shown.
     fn print_extent(&self) -> Option<Vec3> {
         let mut b = Aabb::empty();
-        for (i, t) in self.subtools.iter().enumerate() {
-            let tb = if i == self.active_tool { self.doc.bounds() } else if t.visible { t.bounds } else { continue };
+        for (i, t) in self.session.subtools.iter().enumerate() {
+            let tb = if i == self.session.active_tool { self.session.doc.bounds() } else if t.visible { t.bounds } else { continue };
             b.merge(tb);
         }
         (b.max.cmpge(b.min).all()).then(|| b.max - b.min)
@@ -5277,10 +5220,10 @@ impl App {
     fn print_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for t in &self.subtools {
+        for t in &self.session.subtools {
             (t.id, t.visible).hash(&mut h);
         }
-        (self.active_tool, self.doc.active(), self.history.edits()).hash(&mut h);
+        (self.session.active_tool, self.session.doc.active(), self.session.history.edits()).hash(&mut h);
         h.finish()
     }
 
@@ -5289,9 +5232,9 @@ impl App {
     fn print_check(&mut self) {
         let t = Instant::now();
         let mut report = print::Report { stamp: self.print_stamp(), ..Default::default() };
-        for (i, tool) in self.subtools.iter().enumerate() {
-            let check = if i == self.active_tool {
-                print::check(&self.doc.mesh().indices)
+        for (i, tool) in self.session.subtools.iter().enumerate() {
+            let check = if i == self.session.active_tool {
+                print::check(&self.session.doc.mesh().indices)
             } else if let (true, Some(p)) = (tool.visible, &tool.parked) {
                 print::check(&p.packed.clone().unpack().mesh().indices)
             } else {
@@ -5324,8 +5267,8 @@ impl App {
         let path = std::env::temp_dir().join(format!("klay-selftest-{}.klay", std::process::id()));
         let path_str = path.to_string_lossy().to_string();
         let before = self.project_bytes();
-        let names: Vec<String> = self.subtools.iter().map(|t| t.name.clone()).collect();
-        let active = self.active_tool;
+        let names: Vec<String> = self.session.subtools.iter().map(|t| t.name.clone()).collect();
+        let active = self.session.active_tool;
         self.project_path = path_str.clone();
         let t = Instant::now();
         self.save_project();
@@ -5335,8 +5278,8 @@ impl App {
         self.open_project(&path_str);
         let open_s = t.elapsed().as_secs_f32();
         let after = self.project_bytes();
-        let same_names = self.subtools.iter().map(|t| t.name.clone()).collect::<Vec<_>>() == names;
-        let pass = before == after && same_names && self.active_tool == active;
+        let same_names = self.session.subtools.iter().map(|t| t.name.clone()).collect::<Vec<_>>() == names;
+        let pass = before == after && same_names && self.session.active_tool == active;
         log::info!(
             "selftest: saved {} subtools in {save_s:.2} s ({:.1} MB), opened in {open_s:.2} s, round trip {}",
             names.len(),
@@ -5352,7 +5295,7 @@ impl App {
     /// Replace the hidden triangles of the shown level (carried to every level), undoably.
     /// Hiding everything is refused, as in ZBrush.
     fn apply_hidden(&mut self, hidden: Vec<u8>, what: &str) {
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         let n = mesh.triangle_count();
         if hidden.len() == n && !hidden.par_iter().any(|&h| h == 0) {
             self.workspace.notify("Every polygon would be hidden · nothing changed");
@@ -5362,18 +5305,18 @@ impl App {
             return;
         }
         let t = Instant::now();
-        let before = self.doc.visibility();
-        let level = self.doc.active();
-        self.doc.set_hidden(level, hidden);
-        self.history.push(UndoStep::Visibility(before));
+        let before = self.session.doc.visibility();
+        let level = self.session.doc.active();
+        self.session.doc.set_hidden(level, hidden);
+        self.session.history.push(UndoStep::Visibility(before));
         self.update_hover();
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         self.status = format!(
             "{what}: {} of {} triangles hidden ({:.0} ms over {} levels)",
             fmt_count(mesh.hidden_count()),
             fmt_count(mesh.triangle_count()),
             t.elapsed().as_secs_f32() * 1000.0,
-            self.doc.count()
+            self.session.doc.count()
         );
         log::info!("{}", self.status);
     }
@@ -5386,7 +5329,7 @@ impl App {
     /// Hidden becomes visible and visible hidden (ZBrush: Ctrl + Shift + drag on the
     /// background).
     fn invert_visibility(&mut self) {
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         if mesh.hidden.is_empty() {
             self.workspace.notify("Nothing is hidden · nothing to invert");
             return;
@@ -5398,7 +5341,7 @@ impl App {
     /// Ctrl + Shift + click on the model: show only the polygroup of triangle `tri`, or with
     /// `hide` (Alt) hide it.
     fn isolate_group(&mut self, tri: u32, hide: bool) {
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         let g = mesh.group(tri);
         let hidden: Vec<u8> = (0..mesh.triangle_count() as u32)
             .into_par_iter()
@@ -5413,7 +5356,7 @@ impl App {
         let t = Instant::now();
         let origin = self.canvas_origin();
         let (lo, hi) = (a.min(b) - origin, a.max(b) - origin);
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         let inside = polygroup::tris_in_rect(mesh, self.camera.view_proj(), self.viewport(), lo, hi);
         let any = inside.par_iter().enumerate().any(|(t, &i)| i != 0 && mesh.visible(t as u32));
         log::debug!("select rect: {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
@@ -5436,12 +5379,12 @@ impl App {
             self.workspace.notify("Startup document: wait for the current task to finish");
             return;
         }
-        self.doc.freeze_layers();
+        self.session.doc.freeze_layers();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let pictures = self.pictures();
-        let result = self.with_project_tools(|tools, extras| project::save_pictures(path, tools, extras, self.active_tool, &pictures));
+        let result = self.with_project_tools(|tools, extras| project::save_pictures(path, tools, extras, self.session.active_tool, &pictures));
         self.workspace.notify(match result {
             Ok(bytes) => format!("Config stored with the model as the startup document ({:.1} MB)", bytes as f64 / 1e6),
             Err(e) => format!("Startup document not saved: {e}"),
@@ -5461,7 +5404,7 @@ impl App {
     /// rest, or with `hide` (Alt) hide them. An outline around no visible polygon inverts
     /// visibility, as Ctrl + Shift does.
     fn select_tris(&mut self, inside: Vec<u8>, hide: bool, what: &str) {
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         if inside.len() != mesh.triangle_count() {
             return;
         }
@@ -5486,7 +5429,7 @@ impl App {
             return;
         }
         let screen = self.surface_screen();
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         let (lo, hi) = mesh
             .positions
             .par_iter()
@@ -5527,15 +5470,15 @@ impl App {
     /// undoably.
     fn apply_groups(&mut self, groups: Vec<u16>, what: &str) {
         let t = Instant::now();
-        let before = self.doc.group_runs();
-        let level = self.doc.active();
-        self.doc.set_groups(level, groups);
-        self.history.push(UndoStep::Groups(before));
+        let before = self.session.doc.group_runs();
+        let level = self.session.doc.active();
+        self.session.doc.set_groups(level, groups);
+        self.session.history.push(UndoStep::Groups(before));
         self.status = format!(
             "{what}: {} polygroups ({:.0} ms over {} levels)",
-            self.doc.mesh().group_count(),
+            self.session.doc.mesh().group_count(),
             t.elapsed().as_secs_f32() * 1000.0,
-            self.doc.count()
+            self.session.doc.count()
         );
         log::info!("{}", self.status);
         self.workspace.notify(self.status.clone());
@@ -5547,7 +5490,7 @@ impl App {
     /// Visible). One undo step either way.
     fn group_visible(&mut self) {
         let t = Instant::now();
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         let masked = mesh.mask.par_iter().any(|&m| m > 127);
         let next = mesh.groups.par_iter().copied().max().map_or(1, |m| m.wrapping_add(1));
         let takes = |t: u32| {
@@ -5565,25 +5508,25 @@ impl App {
             .into_par_iter()
             .map(|t| if takes(t) { next } else { mesh.group(t) })
             .collect();
-        let before = self.doc.group_runs();
-        let level = self.doc.active();
-        self.doc.set_groups(level, groups);
+        let before = self.session.doc.group_runs();
+        let level = self.session.doc.active();
+        self.session.doc.set_groups(level, groups);
         if masked {
-            let old = mask::replace(self.doc.mesh_mut(), Vec::new());
+            let old = mask::replace(self.session.doc.mesh_mut(), Vec::new());
             // Undone in this order: the mask comes back, then the groups.
-            self.history.push(UndoStep::Steps(vec![
+            self.session.history.push(UndoStep::Steps(vec![
                 UndoStep::Mask { level, data: MaskData::Whole(old) },
                 UndoStep::Groups(before),
             ]));
         } else {
-            self.history.push(UndoStep::Groups(before));
+            self.session.history.push(UndoStep::Groups(before));
         }
         self.status = format!(
             "Group {}: {} polygroups ({:.0} ms over {} levels)",
             if masked { "masked" } else { "visible" },
-            self.doc.mesh().group_count(),
+            self.session.doc.mesh().group_count(),
             t.elapsed().as_secs_f32() * 1000.0,
-            self.doc.count()
+            self.session.doc.count()
         );
         log::info!("{}", self.status);
         self.workspace.notify(self.status.clone());
@@ -5599,27 +5542,27 @@ impl App {
             Some(VisOp::ShowAll) => self.show_all(),
             Some(VisOp::Invert) => self.invert_visibility(),
             Some(VisOp::Grow) => {
-                if self.doc.mesh().hidden.is_empty() {
+                if self.session.doc.mesh().hidden.is_empty() {
                     self.workspace.notify("Nothing is hidden · nothing to grow");
                 } else {
-                    let hidden = polygroup::grown_visibility(self.doc.mesh());
+                    let hidden = polygroup::grown_visibility(self.session.doc.mesh());
                     self.apply_hidden(hidden, "Grow visibility");
                 }
             }
             Some(VisOp::Shrink) => {
-                if self.doc.mesh().hidden.is_empty() {
+                if self.session.doc.mesh().hidden.is_empty() {
                     self.workspace.notify("Nothing is hidden · hide something first to shrink from it");
                 } else {
-                    let hidden = polygroup::shrunk_visibility(self.doc.mesh());
+                    let hidden = polygroup::shrunk_visibility(self.session.doc.mesh());
                     self.apply_hidden(hidden, "Shrink visibility");
                 }
             }
             Some(VisOp::AutoGroups) => {
-                let groups = polygroup::auto_groups(self.doc.mesh());
+                let groups = polygroup::auto_groups(self.session.doc.mesh());
                 self.apply_groups(groups, "Auto Groups");
             }
             Some(VisOp::ByNormals(angle)) => {
-                let groups = polygroup::groups_by_normals(self.doc.mesh(), angle as f32);
+                let groups = polygroup::groups_by_normals(self.session.doc.mesh(), angle as f32);
                 self.apply_groups(groups, "Group By Normals");
             }
             None => {}
@@ -5653,7 +5596,7 @@ impl App {
         }
         match self.pending_geo.take() {
             Some(GeoOp::WedgeToggle) => {
-                let tool = &mut self.subtools[self.active_tool];
+                let tool = &mut self.session.subtools[self.session.active_tool];
                 if tool.wedge {
                     tool.wedge = false;
                     self.workspace.notify("Remesh off");
@@ -5687,8 +5630,8 @@ impl App {
     /// The creased edges of the shown level as lines of vertices, found again only when the
     /// creases change.
     fn crease_lines(&mut self) -> &[Vec<u32>] {
-        let mesh = self.doc.mesh();
-        let key = (self.doc.generation, self.doc.active(), mesh.crease_version);
+        let mesh = self.session.doc.mesh();
+        let key = (self.session.doc.generation, self.session.doc.active(), mesh.crease_version);
         if self.crease_lines.as_ref().is_none_or(|c| (c.0, c.1, c.2) != key) {
             let lines = crease::chains(&mesh.crease_edges()).0;
             self.crease_lines = Some((key.0, key.1, key.2, lines));
@@ -5698,13 +5641,13 @@ impl App {
 
     /// The creased edges on screen while PolyF is on, broken where they face away.
     fn crease_preview(&mut self) -> Vec<Vec<egui::Pos2>> {
-        if !self.workspace.polyframe || self.doc.mesh().creases.is_empty() {
+        if !self.workspace.polyframe || self.session.doc.mesh().creases.is_empty() {
             return Vec::new();
         }
         let lines = std::mem::take(&mut self.crease_lines);
         let eye = self.camera.eye();
         let scale = self.scale;
-        let mesh = self.doc.mesh();
+        let mesh = self.session.doc.mesh();
         let mut out = Vec::new();
         if let Some((_, _, _, lines)) = &lines {
             let facing = |v: u32| {
@@ -5745,10 +5688,10 @@ impl App {
 
     /// The active stack replaced by `new` after `what` changed its levels: one undo step.
     fn replace_levels(&mut self, what: &str, old: multires::Packed) {
-        self.history.push(UndoStep::Replace(Box::new(old)));
-        self.history.name_last(what);
-        self.morph_targets.remove(&self.subtools[self.active_tool].id);
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        self.session.history.push(UndoStep::Replace(Box::new(old)));
+        self.session.history.name_last(what);
+        self.session.morph_targets.remove(&self.session.subtools[self.session.active_tool].id);
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
@@ -5758,19 +5701,19 @@ impl App {
 
     /// Geometry › Reconstruct Subdiv: a coarser lowest level under the active subtool.
     fn reconstruct_now(&mut self) {
-        if !self.doc.layers.list.is_empty() {
+        if !self.session.doc.layers.list.is_empty() {
             self.workspace.notify("Reconstruct Subdiv: bake or delete the layers first · Mesh › Layers");
             return;
         }
         let t = Instant::now();
-        match self.doc.reconstructed() {
+        match self.session.doc.reconstructed() {
             Ok(new) => {
-                let old = std::mem::replace(&mut self.doc, new);
+                let old = std::mem::replace(&mut self.session.doc, new);
                 self.replace_levels("Reconstruct Subdiv", old.pack());
                 self.status = format!(
                     "Reconstruct Subdiv: new lowest level of {} vertices, {} levels ({:.0} ms)",
-                    fmt_count(self.doc.level_mesh(0).vertex_count()),
-                    self.doc.count(),
+                    fmt_count(self.session.doc.level_mesh(0).vertex_count()),
+                    self.session.doc.count(),
                     t.elapsed().as_secs_f32() * 1000.0
                 );
                 self.workspace.notify(self.status.clone());
@@ -5781,15 +5724,15 @@ impl App {
 
     /// Geometry › Freeze SubDivision Levels, or Unfreeze when frozen.
     fn freeze_now(&mut self) {
-        let old = self.doc.pack_copy();
-        if self.doc.frozen.is_some() {
+        let old = self.session.doc.pack_copy();
+        if self.session.doc.frozen.is_some() {
             let settings = project_all::Settings { dist: self.workspace.project.dist.max(10.0), ..self.workspace.project };
-            match self.doc.unfreeze(&settings) {
+            match self.session.doc.unfreeze(&settings) {
                 Ok(exact) => {
                     self.replace_levels("Unfreeze SubDiv Levels", old);
                     self.status = format!(
                         "Unfreeze: {} levels back, {}",
-                        self.doc.top(),
+                        self.session.doc.top(),
                         if exact { "exactly" } else { "the detail projected onto the new topology" }
                     );
                     self.workspace.notify(self.status.clone());
@@ -5797,13 +5740,13 @@ impl App {
                 Err(e) => self.workspace.notify(format!("Unfreeze: {e}")),
             }
         } else {
-            if !self.doc.layers.list.is_empty() {
+            if !self.session.doc.layers.list.is_empty() {
                 self.workspace.notify("Freeze SubDiv Levels: bake or delete the layers first · Mesh › Layers");
                 return;
             }
-            if self.doc.freeze() {
+            if self.session.doc.freeze() {
                 self.replace_levels("Freeze SubDiv Levels", old);
-                self.status = format!("Freeze SubDiv Levels: {} levels kept aside · edit the lowest level, then Unfreeze", self.doc.frozen_levels());
+                self.status = format!("Freeze SubDiv Levels: {} levels kept aside · edit the lowest level, then Unfreeze", self.session.doc.frozen_levels());
                 self.workspace.notify(self.status.clone());
             } else {
                 self.workspace.notify("Freeze SubDiv Levels: no levels to freeze");
@@ -5813,15 +5756,15 @@ impl App {
 
     /// Geometry › Crease: Crease PG, Crease or UnCrease on the shown level, undoably.
     fn crease_now(&mut self, op: crease::CreaseOp) {
-        let level = self.doc.active();
-        if level != self.doc.top() {
+        let level = self.session.doc.active();
+        if level != self.session.doc.top() {
             self.status = format!("{}: crease on the highest subdivision level", op.name());
             self.workspace.notify(self.status.clone());
             return;
         }
-        let bits = op.bits(self.doc.mesh());
-        let old = self.doc.swap_creases(level, bits);
-        self.history.push(UndoStep::Creases { level, bits: old });
+        let bits = op.bits(self.session.doc.mesh());
+        let old = self.session.doc.swap_creases(level, bits);
+        self.session.history.push(UndoStep::Creases { level, bits: old });
         let n = self.crease_lines().iter().map(|l| l.len().saturating_sub(1)).sum::<usize>();
         self.status = format!("{}: {} creased edges", op.name(), fmt_count(n));
         log::info!("{}", self.status);
@@ -5830,11 +5773,11 @@ impl App {
 
     /// Whether the shown mesh is closed, and its area, measured once per stack and level.
     fn wedge_info(&mut self) -> (bool, f32) {
-        let key = (self.doc.generation, self.doc.active());
+        let key = (self.session.doc.generation, self.session.doc.active());
         match self.wedge_info {
             Some((g, l, closed, area)) if (g, l) == key => (closed, area),
             _ => {
-                let (closed, area) = (wedge::closed(self.doc.mesh()), wedge::area(self.doc.mesh()));
+                let (closed, area) = (wedge::closed(self.session.doc.mesh()), wedge::area(self.session.doc.mesh()));
                 self.wedge_info = Some((key.0, key.1, closed, area));
                 (closed, area)
             }
@@ -5843,7 +5786,7 @@ impl App {
 
     /// Why Wedge cannot run on the active subtool now, if it cannot.
     fn wedge_refusal(&mut self) -> Option<String> {
-        if self.doc.count() > 1 {
+        if self.session.doc.count() > 1 {
             return Some("Remesh needs a subtool without subdivision levels · Geometry: Del Higher / Del Lower".into());
         }
         if !self.wedge_info().0 {
@@ -5863,7 +5806,7 @@ impl App {
             self.status = why;
             return;
         }
-        let mesh = self.doc.mesh().clone();
+        let mesh = self.session.doc.mesh().clone();
         let settings = self.wedge;
         self.start_geo("Remesh", on, move || {
             // An internal inconsistency is reported, not allowed to take the model down.
@@ -5879,22 +5822,22 @@ impl App {
     /// Delete the levels above (`higher`) or below the shown one (ZBrush: Del Higher, Del
     /// Lower). Not undoable: the undo list, whose steps name levels, is cleared.
     fn delete_levels(&mut self, higher: bool) {
-        if higher && !self.doc.layers.list.is_empty() {
+        if higher && !self.session.doc.layers.list.is_empty() {
             self.workspace.notify("Bake or delete the layers before Del Higher · Mesh › Layers");
             return;
         }
-        let n = if higher { self.doc.delete_higher() } else { self.doc.delete_lower() };
+        let n = if higher { self.session.doc.delete_higher() } else { self.session.doc.delete_lower() };
         if n == 0 {
             self.workspace.notify(if higher { "No levels above this one" } else { "No levels below this one" });
             return;
         }
-        self.history.clear();
+        self.session.history.clear();
         self.show_active_level();
         self.status = format!(
             "{}: {n} level{} deleted, {} vertices at the base · undo history cleared",
             if higher { "Del Higher" } else { "Del Lower" },
             if n == 1 { "" } else { "s" },
-            fmt_count(self.doc.vertex_counts()[0])
+            fmt_count(self.session.doc.vertex_counts()[0])
         );
         self.workspace.notify(self.status.clone());
     }
@@ -5935,7 +5878,7 @@ impl App {
                 self.pending_geo = Some(GeoOp::WedgeToggle);
                 self.run_pending_geo();
                 let ms = t.elapsed().as_secs_f32() * 1000.0;
-                let on = self.subtools[self.active_tool].wedge;
+                let on = self.session.subtools[self.session.active_tool].wedge;
                 let after = self.mesh().vertex_count();
                 check(self, &format!("Remesh on at {}: {} -> {} vertices in {ms:.0} ms", self.wedge.resolution, fmt_count(before), fmt_count(after)), on && after > 0);
                 let ok = solid(self);
@@ -5961,8 +5904,8 @@ impl App {
                 let (d, t) = (drawn(self), self.mesh().triangle_count());
                 check(self, &format!("GPU draws the {} remeshed triangles", fmt_count(d)), d == t);
                 let t = Instant::now();
-                self.history.undo(&mut self.doc);
-                self.history.undo(&mut self.doc);
+                self.session.history.undo(&mut self.session.doc);
+                self.session.history.undo(&mut self.session.doc);
                 self.show_active_level();
                 let ms = t.elapsed().as_secs_f32() * 1000.0;
                 let back = self.mesh().vertex_count() == self.selftest_groups_state.0;
@@ -6032,7 +5975,7 @@ impl App {
                 let at_centre = self.pick_subtool();
                 self.cursor = centre + Vec2::new(half.x * 2.2, 0.0);
                 let off_centre = self.pick_subtool();
-                check(self, &format!("GPU pick: visible centre -> {at_centre:?}, hidden side -> {off_centre:?}"), at_centre == Some(self.active_tool) && off_centre.is_none());
+                check(self, &format!("GPU pick: visible centre -> {at_centre:?}, hidden side -> {off_centre:?}"), at_centre == Some(self.session.active_tool) && off_centre.is_none());
                 let corner = self.canvas_origin() + Vec2::splat(30.0);
                 let t = Instant::now();
                 self.gesture(cs, corner, corner);
@@ -6045,9 +5988,9 @@ impl App {
                 let drawn = self.gfx.as_ref().map_or(0, Gfx::drawn_triangles);
                 check(self, &format!("GPU draws all {} triangles again", fmt_count(drawn)), drawn == total);
                 let t = Instant::now();
-                self.history.undo(&mut self.doc);
-                self.history.undo(&mut self.doc);
-                self.history.undo(&mut self.doc);
+                self.session.history.undo(&mut self.session.doc);
+                self.session.history.undo(&mut self.session.doc);
+                self.session.history.undo(&mut self.session.doc);
                 self.show_active_level();
                 let undo_ms = t.elapsed().as_secs_f32() * 1000.0;
                 let before = self.selftest_groups_state.2;
@@ -6074,8 +6017,8 @@ impl App {
     fn selftest_subtools(&mut self) -> bool {
         let mut ok = true;
         let saved = self.cursor;
-        for i in 0..self.subtools.len() {
-            let b = if i == self.active_tool { self.doc.bounds() } else { self.subtools[i].bounds };
+        for i in 0..self.session.subtools.len() {
+            let b = if i == self.session.active_tool { self.session.doc.bounds() } else { self.session.subtools[i].bounds };
             // The centre of the bounds, or for a shape with a hole there (Ring3D) a point
             // three eighths of the way out along X or Z.
             let (c, e) = ((b.min + b.max) * 0.5, (b.max - b.min) * 0.375);
@@ -6089,14 +6032,14 @@ impl App {
             }
             let pass = got == Some(i);
             ok &= pass;
-            log::info!("selftest: pick on {} -> {:?} ({})", self.subtools[i].name, got.map(|g| &self.subtools[g].name), if pass { "ok" } else { "FAIL" });
+            log::info!("selftest: pick on {} -> {:?} ({})", self.session.subtools[i].name, got.map(|g| &self.session.subtools[g].name), if pass { "ok" } else { "FAIL" });
         }
         self.cursor = self.canvas_origin() + Vec2::splat(4.0);
         let got = self.pick_subtool();
         ok &= got.is_none();
         log::info!("selftest: pick in the canvas corner -> {got:?} ({})", if got.is_none() { "ok" } else { "FAIL" });
-        let target = (self.active_tool + 1) % self.subtools.len();
-        let b = self.subtools[target].bounds;
+        let target = (self.session.active_tool + 1) % self.session.subtools.len();
+        let b = self.session.subtools[target].bounds;
         let (c, e) = ((b.min + b.max) * 0.5, (b.max - b.min) * 0.375);
         for p in [c, c + Vec3::X * e.x, c - Vec3::X * e.x, c + Vec3::Z * e.z, c - Vec3::Z * e.z] {
             self.cursor = self.project(p);
@@ -6104,16 +6047,16 @@ impl App {
                 break;
             }
         }
-        if let Some(i) = self.pick_subtool().filter(|&i| i != self.active_tool) {
+        if let Some(i) = self.pick_subtool().filter(|&i| i != self.session.active_tool) {
             self.select_subtool(i);
         }
-        let pass = self.active_tool == target && self.subtools.iter().filter(|t| t.parked.is_none()).count() == 1;
+        let pass = self.session.active_tool == target && self.session.subtools.iter().filter(|t| t.parked.is_none()).count() == 1;
         ok &= pass;
-        log::info!("selftest: Alt + click path selected {} ({})", self.subtools[self.active_tool].name, if pass { "ok" } else { "FAIL" });
+        log::info!("selftest: Alt + click path selected {} ({})", self.session.subtools[self.session.active_tool].name, if pass { "ok" } else { "FAIL" });
         log::info!(
             "selftest: active stack {} MB in RAM, parked {} MB in RAM, stand-ins {} MB on GPU, active levels {} MB on GPU",
-            self.doc.bytes() / 1_000_000,
-            self.subtools.iter().filter_map(|t| t.parked.as_ref()).map(|p| p.packed.bytes() + p.history.bytes()).sum::<usize>() / 1_000_000,
+            self.session.doc.bytes() / 1_000_000,
+            self.session.subtools.iter().filter_map(|t| t.parked.as_ref()).map(|p| p.packed.bytes() + p.history.bytes()).sum::<usize>() / 1_000_000,
             self.gfx.as_ref().map_or(0, Gfx::stand_in_bytes) / 1_000_000,
             self.gfx.as_ref().map_or(0, Gfx::level_bytes) / 1_000_000,
         );
@@ -6146,10 +6089,10 @@ impl App {
                 }
                 if k == 90 {
                     t.ok = true;
-                    t.original = self.doc.mesh().positions.clone();
+                    t.original = self.session.doc.mesh().positions.clone();
                     // Centre the active subtool, so the action line stays inside the frame
                     // however many subtools there are.
-                    let b = self.doc.bounds();
+                    let b = self.session.doc.bounds();
                     self.camera.target = (b.min + b.max) * 0.5;
                     self.camera.distance = (b.max - b.min).length() * 1.6;
                     next(t);
@@ -6157,7 +6100,7 @@ impl App {
             }
             // W, then draw an action line from the middle of the subtool to the right.
             1 => {
-                let b = self.doc.bounds();
+                let b = self.session.doc.bounds();
                 let centre = self.project((b.min + b.max) * 0.5);
                 // Short enough that the circles stay inside the document frame (the border
                 // around it always navigates) even with several subtools framed.
@@ -6186,7 +6129,7 @@ impl App {
                 let line = self.action_line.unwrap();
                 if k == 0 {
                     self.on_key([KeyCode::KeyW, KeyCode::KeyE, KeyCode::KeyR][t.phase - 2]);
-                    t.before = self.doc.mesh().positions.clone();
+                    t.before = self.session.doc.mesh().positions.clone();
                     t.press = self.project(if mode == Mode::Move { line.mid() } else { line.end });
                     t.pivot = self.project(line.start);
                     self.cursor_moved(t.press, false);
@@ -6230,7 +6173,7 @@ impl App {
                         use rayon::prelude::*;
                         t.before.par_iter().map(|&p| map.apply(p)).collect()
                     };
-                    let err = worst(&self.doc.mesh().positions, &want);
+                    let err = worst(&self.session.doc.mesh().positions, &want);
                     let (detail, pass) = match mode {
                         Mode::Move => {
                             let got = self.project(shown.mid());
@@ -6243,7 +6186,7 @@ impl App {
                             (format!("rotation {deg:.2}° (want 90)"), (deg - 90.0).abs() < 0.5)
                         }
                     };
-                    let pass = pass && err < 1e-4 && self.history.can_undo();
+                    let pass = pass && err < 1e-4 && self.session.history.can_undo();
                     t.ok &= pass;
                     let n = t.release_frame.len();
                     log::info!(
@@ -6262,14 +6205,14 @@ impl App {
                 if k < 3 {
                     self.pending_undo = true;
                 } else if k == 4 {
-                    let err = worst(&self.doc.mesh().positions, &t.original);
-                    let pass = err < 1e-4 && self.history.can_redo();
+                    let err = worst(&self.session.doc.mesh().positions, &t.original);
+                    let pass = err < 1e-4 && self.session.history.can_redo();
                     t.ok &= pass;
                     log::info!("selftest-transpose: three undos restore the subtool to {err:.1e} ({})", if pass { "ok" } else { "FAIL" });
                     // The GPU copy was mapped in place six times, never uploaded: it has to
                     // agree with the CPU.
                     if let Some(gpu) = self.gfx.as_ref().and_then(Gfx::read_positions) {
-                        let err = worst(&gpu, &self.doc.mesh().positions);
+                        let err = worst(&gpu, &self.session.doc.mesh().positions);
                         let pass = err < 1e-4;
                         t.ok &= pass;
                         log::info!("selftest-transpose: GPU copy of the shown level vs CPU {err:.1e} ({})", if pass { "ok" } else { "FAIL" });
@@ -6277,7 +6220,7 @@ impl App {
                     let avg = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
                     log::info!(
                         "selftest-transpose: level {} ({} vertices): idle frame {:.2} ms, frame while dragging (GPU preview) {:.2} ms, release frame + next frame: move {:.1} + {:.1}, scale {:.1} + {:.1}, rotate {:.1} + {:.1} ms",
-                        self.doc.active(),
+                        self.session.doc.active(),
                         fmt_count(self.mesh().vertex_count()),
                         avg(&t.idle),
                         avg(&t.drag),
@@ -6329,7 +6272,7 @@ impl App {
         }
         // The scripted pressures stand in for the pen: keep the tablet from overwriting them.
         let tablet = self.tablet.take();
-        let centre = self.project((self.doc.bounds().min + self.doc.bounds().max) * 0.5);
+        let centre = self.project((self.session.doc.bounds().min + self.session.doc.bounds().max) * 0.5);
         let step = Vec2::new(self.viewport().y * 0.01, 0.0);
         // (vertices moved, deepest move, ms per stroke); every stroke is undone.
         let mut undone = true;
@@ -6337,7 +6280,7 @@ impl App {
             app.pressure = p;
             app.workspace.pressure_size = size;
             app.workspace.pressure_intensity = intensity;
-            let before = app.doc.mesh().positions.clone();
+            let before = app.session.doc.mesh().positions.clone();
             let t = Instant::now();
             app.cursor_moved(centre, false);
             app.left_press(false, false);
@@ -6346,9 +6289,9 @@ impl App {
             }
             app.left_release();
             let ms = t.elapsed().as_secs_f32() * 1000.0;
-            let moves: Vec<f32> = app.doc.mesh().positions.par_iter().zip(&before).map(|(a, b)| (*a - *b).length()).collect();
-            app.history.undo(&mut app.doc);
-            undone &= app.doc.mesh().positions.par_iter().zip(&before).all(|(a, b)| (*a - *b).length() < 1e-6);
+            let moves: Vec<f32> = app.session.doc.mesh().positions.par_iter().zip(&before).map(|(a, b)| (*a - *b).length()).collect();
+            app.session.history.undo(&mut app.session.doc);
+            undone &= app.session.doc.mesh().positions.par_iter().zip(&before).all(|(a, b)| (*a - *b).length() < 1e-6);
             let moved = moves.iter().filter(|&&d| d > 1e-7).count();
             (moved, moves.iter().copied().fold(0.0, f32::max), ms)
         };
@@ -6415,7 +6358,7 @@ impl App {
         let kind = kinds[t.index];
         let frame = t.frame;
         t.frame += 1;
-        let centre = self.project((self.doc.bounds().min + self.doc.bounds().max) * 0.5);
+        let centre = self.project((self.session.doc.bounds().min + self.session.doc.bounds().max) * 0.5);
         let check_gpu = |app: &App| {
             let gpu = app
                 .gfx
@@ -6434,7 +6377,7 @@ impl App {
         match frame {
             19 if matches!(kind, BrushKind::SmoothValleys | BrushKind::SmoothPeaks) && !t.rippled => {
                 t.rippled = true;
-                let mesh = self.doc.mesh_mut();
+                let mesh = self.session.doc.mesh_mut();
                 let sel = mesh.select_sphere(Vec3::ZERO, f32::MAX.sqrt());
                 let rippled = sel.par_map(|_, v| {
                     let p = mesh.positions[v as usize];
@@ -6445,9 +6388,9 @@ impl App {
             }
             20 => {
                 t.original = self.mesh().positions.clone();
-                self.workspace.select_brush(&mut self.brush, kind);
-                self.brush.radius = 0.4;
-                self.brush.strength = 0.7;
+                self.workspace.select_brush(&mut self.session.brush, kind);
+                self.session.brush.radius = 0.4;
+                self.session.brush.strength = 0.7;
                 self.on_key(KeyCode::KeyQ);
                 self.cursor_moved(centre, false);
                 self.left_press(false, false);
@@ -6462,13 +6405,13 @@ impl App {
                 );
                 assert!(t.edited.iter().all(|p| p.is_finite()));
                 check_gpu(self);
-                self.history.undo(&mut self.doc);
+                self.session.history.undo(&mut self.session.doc);
                 self.show_active_level();
             }
             40 => {
                 assert!(self.mesh().positions == t.original, "{kind:?} undo");
                 check_gpu(self);
-                self.history.redo(&mut self.doc);
+                self.session.history.redo(&mut self.session.doc);
                 self.show_active_level();
             }
             46 => {
@@ -6481,7 +6424,7 @@ impl App {
                     "{kind:?} redo"
                 );
                 check_gpu(self);
-                self.history.undo(&mut self.doc);
+                self.session.history.undo(&mut self.session.doc);
                 self.show_active_level();
                 log::info!(
                     "selftest-brushes: {} canvas, GPU, undo and redo (ok)",
@@ -6506,14 +6449,14 @@ impl App {
         };
         let frame = t.frame;
         t.frame += 1;
-        let centre = self.project((self.doc.bounds().min + self.doc.bounds().max) * 0.5);
+        let centre = self.project((self.session.doc.bounds().min + self.session.doc.bounds().max) * 0.5);
         match frame {
             20 => {
                 t.original = self.mesh().positions.clone();
-                t.edited = vec![Vec3::splat(self.history.edits() as f32)];
-                self.workspace.select_brush(&mut self.brush, kind);
-                self.brush.radius = 1e-5;
-                self.brush.strength = 1.0;
+                t.edited = vec![Vec3::splat(self.session.history.edits() as f32)];
+                self.workspace.select_brush(&mut self.session.brush, kind);
+                self.session.brush.radius = 1e-5;
+                self.session.brush.strength = 1.0;
                 self.on_key(KeyCode::KeyQ);
                 self.cursor_moved(centre, false);
                 self.left_press(false, false);
@@ -6540,12 +6483,12 @@ impl App {
             t.ok &= pass;
             log::info!("selftest-paint: {what} ({})",if pass{"ok"}else{"FAIL"});
         };
-        let centre=self.project((self.doc.bounds().min+self.doc.bounds().max)*0.5);
+        let centre=self.project((self.session.doc.bounds().min+self.session.doc.bounds().max)*0.5);
         match k {
             20=>{
                 t.ok=true;t.original=self.mesh().positions.clone();
-                self.workspace.select_brush(&mut self.brush,BrushKind::Paint);
-                self.brush.color=[215,72,39];self.brush.radius=0.4;
+                self.workspace.select_brush(&mut self.session.brush,BrushKind::Paint);
+                self.session.brush.color=[215,72,39];self.session.brush.radius=0.4;
                 self.workspace.assets.texture=brush_asset::Pattern::Marble;
                 self.on_key(KeyCode::KeyQ);
                 self.cursor_moved(centre,false);self.left_press(false,false);
@@ -6558,12 +6501,12 @@ impl App {
                 check(t,"RGB mode preserves positions",self.mesh().positions==t.original);
                 let gpu=self.gfx.as_ref().and_then(Gfx::read_colors).unwrap_or_default();
                 check(t,"GPU paint matches CPU",gpu==t.painted);
-                self.history.undo(&mut self.doc);self.show_active_level();
+                self.session.history.undo(&mut self.session.doc);self.show_active_level();
             },
             42=>{
                 let gpu=self.gfx.as_ref().and_then(Gfx::read_colors).unwrap_or_default();
                 check(t,"undo clears CPU and GPU paint",self.mesh().colors.iter().all(|c|c[3]==0)&&gpu.iter().all(|c|c[3]==0)&&gpu.len()==t.original.len());
-                self.history.redo(&mut self.doc);self.show_active_level();
+                self.session.history.redo(&mut self.session.doc);self.show_active_level();
             },
             49=>{
                 let gpu=self.gfx.as_ref().and_then(Gfx::read_colors).unwrap_or_default();
@@ -6590,14 +6533,14 @@ impl App {
         match phase {
             0 => {
                 self.selftest_curve_state = CurveTest { ok: true, ..CurveTest::default() };
-                self.workspace.select_brush(&mut self.brush, BrushKind::Zipper);
+                self.workspace.select_brush(&mut self.session.brush, BrushKind::Zipper);
                 self.workspace.assets = sculpt::StampSettings::default();
-                self.brush.radius = 0.15;
-                self.brush.strength = 1.0;
+                self.session.brush.radius = 0.15;
+                self.session.brush.strength = 1.0;
                 self.pressure = None;
                 let original = self.mesh().positions.clone();
                 let vp = self.viewport();
-                let c = self.project((self.doc.bounds().min + self.doc.bounds().max) * 0.5);
+                let c = self.project((self.session.doc.bounds().min + self.session.doc.bounds().max) * 0.5);
                 let len = vp.y * 0.5;
                 // A gentle arc, drawn every 2 px, with or without a few pixels of hand shake.
                 let path = |shake: f32| -> Vec<Vec2> {
@@ -6624,7 +6567,7 @@ impl App {
                     (app.mesh().positions.clone(), untouched, ms)
                 };
                 let undo = |app: &mut Self| {
-                    app.history.undo(&mut app.doc);
+                    app.session.history.undo(&mut app.session.doc);
                     app.show_active_level();
                 };
                 let (shaky, steady) = (path(3.0), path(0.0));
@@ -6651,7 +6594,7 @@ impl App {
                 let n = shaky_curve.points.len();
                 let (mut middle, mut ends) = (0.0f32, 0.0f32);
                 for (i, &p) in shaky_curve.points.iter().enumerate() {
-                    let d = gap(p) / self.brush.radius;
+                    let d = gap(p) / self.session.brush.radius;
                     if i * 10 < n || i * 10 > n * 9 { ends = ends.max(d) } else { middle = middle.max(d) }
                 }
                 let lengths = (shaky_curve.along.last().copied().unwrap_or(0.0), steady_curve.along.last().copied().unwrap_or(0.0));
@@ -6718,21 +6661,21 @@ impl App {
                     let d = max_diff(&gpu[..t.bent.len()], &t.bent);
                     check(self, &format!("GPU copy of the bent result matches the CPU ({d:.1e})"), d < 1e-5);
                 }
-                self.history.undo(&mut self.doc);
+                self.session.history.undo(&mut self.session.doc);
                 self.show_active_level();
                 let d1 = max_diff(&self.mesh().positions, &t.applied);
                 let gone = self.live_curve().is_none();
-                self.history.undo(&mut self.doc);
+                self.session.history.undo(&mut self.session.doc);
                 self.show_active_level();
                 let d0 = max_diff(&self.mesh().positions, &t.original);
                 check(self, &format!("undo takes back the bend ({d1:.1e}), then the curve ({d0:.1e}); the curve is let go"), d1 < 1e-5 && d0 < 1e-5 && gone);
-                self.history.redo(&mut self.doc);
-                self.history.redo(&mut self.doc);
+                self.session.history.redo(&mut self.session.doc);
+                self.session.history.redo(&mut self.session.doc);
                 self.show_active_level();
                 let d2 = max_diff(&self.mesh().positions, &t.bent);
                 check(self, &format!("redo brings both back ({d2:.1e})"), d2 < 1e-5);
                 // Esc lets an applied curve go and keeps its result.
-                let c = self.project((self.doc.bounds().min + self.doc.bounds().max) * 0.5);
+                let c = self.project((self.session.doc.bounds().min + self.session.doc.bounds().max) * 0.5);
                 self.cursor_moved(c, false);
                 self.left_press(false, false);
                 self.cursor_moved(c + Vec2::new(60.0, 0.0), false);
@@ -6752,8 +6695,8 @@ impl App {
     /// strokes through the real handlers (the cuts meet at wide angles), then the view is
     /// turned. No cut may push an earlier one back out, and the GPU copy must match.
     fn selftest_clip_cuts(&mut self) -> bool {
-        self.workspace.select_brush(&mut self.brush, BrushKind::ClipLine);
-        let b = self.doc.bounds();
+        self.workspace.select_brush(&mut self.session.brush, BrushKind::ClipLine);
+        let b = self.session.doc.bounds();
         let c = self.project((b.min + b.max) * 0.5);
         let r = (self.project((b.min + b.max) * 0.5 + Vec3::X * (b.max - b.min).max_element() * 0.5) - c).length();
         // Two cuts meeting at a point near the top, each taking the outside of the slice,
@@ -6811,10 +6754,10 @@ impl App {
         match phase {
             0 => {
                 self.selftest_curve_state = CurveTest { ok: true, ..CurveTest::default() };
-                self.workspace.select_brush(&mut self.brush, BrushKind::CurveTube);
-                let b = self.doc.bounds();
+                self.workspace.select_brush(&mut self.session.brush, BrushKind::CurveTube);
+                let b = self.session.doc.bounds();
                 let (centre, size) = ((b.min + b.max) * 0.5, (b.max - b.min).max_element());
-                self.brush.radius = size * 0.022;
+                self.session.brush.radius = size * 0.022;
                 self.workspace.tube_taper = 0.35;
                 self.pressure = None;
                 let original = self.mesh().positions.clone();
@@ -6881,7 +6824,7 @@ impl App {
                     check(self, &format!("GPU copy of the model with its tubes matches the CPU ({d:.1e})"), d < 1e-6);
                 }
                 let undo = |app: &mut Self| {
-                    app.history.undo(&mut app.doc);
+                    app.session.history.undo(&mut app.session.doc);
                     app.show_active_level();
                 };
                 undo(self);
@@ -6893,7 +6836,7 @@ impl App {
                 let back = self.mesh().positions == t.original;
                 check(self, &format!("undo takes back the bend ({d1:.1e}), then every tube"), same && d1 == 0.0 && back);
                 for _ in 0..10 {
-                    self.history.redo(&mut self.doc);
+                    self.session.history.redo(&mut self.session.doc);
                 }
                 self.show_active_level();
                 check(self, "redo brings them all back", self.mesh().positions == t.bent);
@@ -6915,9 +6858,9 @@ impl App {
         match phase {
             0 => {
                 self.selftest_curve_state = CurveTest { ok: true, ..CurveTest::default() };
-                self.workspace.select_brush(&mut self.brush, BrushKind::InsertMesh);
+                self.workspace.select_brush(&mut self.session.brush, BrushKind::InsertMesh);
                 self.pressure = None;
-                let b = self.doc.bounds();
+                let b = self.session.doc.bounds();
                 let (centre, size) = ((b.min + b.max) * 0.5, (b.max - b.min).max_element());
                 let original = self.mesh().positions.clone();
                 let groups = self.mesh().group_count();
@@ -6956,12 +6899,12 @@ impl App {
                     check(self, &format!("GPU copy of the model with its inserts matches the CPU ({d:.1e})"), d < 1e-6);
                 }
                 for _ in 0..4 {
-                    self.history.undo(&mut self.doc);
+                    self.session.history.undo(&mut self.session.doc);
                 }
                 self.show_active_level();
                 check(self, "undo takes every insert back", self.mesh().positions == t.original);
                 for _ in 0..4 {
-                    self.history.redo(&mut self.doc);
+                    self.session.history.redo(&mut self.session.doc);
                 }
                 self.show_active_level();
                 check(self, "redo brings them all back", self.mesh().positions == t.bent);
@@ -6985,9 +6928,9 @@ impl App {
             0 => {
                 self.selftest_curve_state = CurveTest { ok: true, ..CurveTest::default() };
                 self.workspace.sculptris = true;
-                self.workspace.select_brush(&mut self.brush, BrushKind::ClayBuildup);
+                self.workspace.select_brush(&mut self.session.brush, BrushKind::ClayBuildup);
                 self.pressure = None;
-                let b = self.doc.bounds();
+                let b = self.session.doc.bounds();
                 let (centre, size) = ((b.min + b.max) * 0.5, (b.max - b.min).max_element());
                 let original = self.mesh().positions.clone();
                 let tris = self.mesh().triangle_count();
@@ -6995,7 +6938,7 @@ impl App {
                 let r = (self.project(centre + Vec3::X * size * 0.5) - c).length();
                 let mut moves = Vec::new();
                 for (k, share) in [0.08f32, 0.04, 0.02].into_iter().enumerate() {
-                    self.brush.radius = size * share;
+                    self.session.brush.radius = size * share;
                     let y = (k as f32 - 1.0) * r * 0.3;
                     let (from, to) = (c + Vec2::new(-r * 0.6, y), c + Vec2::new(r * 0.6, y + r * 0.1));
                     self.cursor_moved(from, false);
@@ -7065,7 +7008,7 @@ impl App {
         let faces = |app: &Self| app.zmodel.as_ref().map_or(0, |z| z.poly.faces.len());
         let gpu_ok = |app: &Self| {
             app.gfx.as_ref().and_then(Gfx::read_positions).is_none_or(|g| {
-                let m = app.doc.mesh();
+                let m = app.session.doc.mesh();
                 g.len() >= m.vertex_count() && g.iter().zip(&m.positions).all(|(a, b)| a.distance(*b) < 1e-6)
             })
         };
@@ -7088,8 +7031,8 @@ impl App {
                 if self.camera.forward().y > 0.0 {
                     self.camera.pitch = -self.camera.pitch;
                 }
-                self.workspace.select_brush(&mut self.brush, BrushKind::ZModeler);
-                self.selftest_curve_state.original = self.doc.mesh().positions.clone();
+                self.workspace.select_brush(&mut self.session.brush, BrushKind::ZModeler);
+                self.selftest_curve_state.original = self.session.doc.mesh().positions.clone();
                 Some(1)
             }
             1 => {
@@ -7097,7 +7040,7 @@ impl App {
                 let c = at(self, Vec3::new(0.5, 0.5, 1.0));
                 let up = at(self, Vec3::new(0.5, 0.5, 1.6));
                 drag(self, c, up);
-                check(self, &format!("QMesh pulls a quad out: {} polygons, front now at z {:.2}", faces(self), self.doc.bounds().max.z), faces(self) == 28 && self.doc.bounds().max.z > 1.3);
+                check(self, &format!("QMesh pulls a quad out: {} polygons, front now at z {:.2}", faces(self), self.session.doc.bounds().max.z), faces(self) == 28 && self.session.doc.bounds().max.z > 1.3);
                 Some(2)
             }
             2 => {
@@ -7119,28 +7062,28 @@ impl App {
             4 => {
                 check(self, "GPU copy matches after Insert", gpu_ok(self));
                 self.workspace.zm_poly = PolyAction::Polygroup;
-                let groups = self.doc.mesh().group_count();
+                let groups = self.session.doc.mesh().group_count();
                 let c = at(self, Vec3::new(-0.5, -0.5, 1.0));
                 drag(self, c, c);
-                check(self, &format!("Polygroup makes a new group ({groups} → {})", self.doc.mesh().group_count()), self.doc.mesh().group_count() == groups + 1);
+                check(self, &format!("Polygroup makes a new group ({groups} → {})", self.session.doc.mesh().group_count()), self.session.doc.mesh().group_count() == groups + 1);
                 Some(5)
             }
             5 => {
                 // Move the middle point of the top.
                 let p = Vec3::new(0.0, 1.0, 0.0);
                 let c = at(self, p);
-                let before = self.doc.mesh().positions.iter().map(|q| q.distance(p)).fold(f32::MAX, f32::min);
+                let before = self.session.doc.mesh().positions.iter().map(|q| q.distance(p)).fold(f32::MAX, f32::min);
                 drag(self, c, c + Vec2::new(30.0, -30.0));
-                let moved = !self.doc.mesh().positions.iter().any(|q| q.distance(p) < 1e-4);
+                let moved = !self.session.doc.mesh().positions.iter().any(|q| q.distance(p) < 1e-4);
                 check(self, "a point moves", before < 1e-4 && moved);
                 Some(6)
             }
             _ => {
                 check(self, "GPU copy matches after the point move", gpu_ok(self));
-                let steps = self.history.names().0.iter().filter(|n| n.starts_with("ZModeler")).count();
+                let steps = self.session.history.names().0.iter().filter(|n| n.starts_with("ZModeler")).count();
                 self.history_jump(-(steps as i64));
-                let back = self.doc.mesh().positions.len() == self.selftest_curve_state.original.len();
-                check(self, &format!("{steps} undo steps put the cube back"), steps == 5 && back && self.doc.mesh().triangle_count() == 48);
+                let back = self.session.doc.mesh().positions.len() == self.selftest_curve_state.original.len();
+                check(self, &format!("{steps} undo steps put the cube back"), steps == 5 && back && self.session.doc.mesh().triangle_count() == 48);
                 let ok = self.selftest_curve_state.ok;
                 log::info!("selftest-zmodeler: {}", if ok { "all passed" } else { "FAILED" });
                 None
@@ -7161,8 +7104,8 @@ impl App {
             t.ok &= pass;
             log::info!("selftest-mask: {what} ({})", if pass { "ok" } else { "FAIL" });
         };
-        let masked = |app: &App| app.doc.mesh().mask.iter().filter(|&&m| m > 127).count();
-        let centre = self.project((self.doc.bounds().min + self.doc.bounds().max) * 0.5);
+        let masked = |app: &App| app.session.doc.mesh().mask.iter().filter(|&&m| m > 127).count();
+        let centre = self.project((self.session.doc.bounds().min + self.session.doc.bounds().max) * 0.5);
         // Inside the document frame but off the model.
         let background = self.canvas_origin() + Vec2::splat(50.0 * self.scale);
         // Press, then release on the same frame: a click.
@@ -7182,7 +7125,7 @@ impl App {
                 }
                 if k == 90 {
                     t.ok = true;
-                    t.original = self.doc.mesh().positions.clone();
+                    t.original = self.session.doc.mesh().positions.clone();
                     self.on_key(KeyCode::KeyQ);
                     next(t);
                 }
@@ -7203,7 +7146,7 @@ impl App {
                     self.left_release();
                     self.modifiers = ModifiersState::empty();
                     let n = masked(self);
-                    check(t, &format!("Ctrl + drag masked {n} vertices"), n > 0 && self.history.can_undo());
+                    check(t, &format!("Ctrl + drag masked {n} vertices"), n > 0 && self.session.history.can_undo());
                     next(t);
                 }
             }
@@ -7214,7 +7157,7 @@ impl App {
                 }
                 if k == 60 {
                     let gpu = self.gfx.as_ref().and_then(Gfx::read_mask).unwrap_or_default();
-                    let cpu = &self.doc.mesh().mask;
+                    let cpu = &self.session.doc.mesh().mask;
                     check(t, "GPU mask matches the CPU", gpu.len() >= cpu.len() && gpu[..cpu.len()] == cpu[..]);
                     next(t);
                 }
@@ -7224,10 +7167,10 @@ impl App {
                 let n = masked(self);
                 let ms = click(self, background, ModifiersState::CONTROL);
                 t.costs.push(("invert (Ctrl + click background)", ms));
-                let total = self.doc.mesh().vertex_count();
+                let total = self.session.doc.mesh().vertex_count();
                 check(t, "Ctrl + click on the background inverts", masked(self) == total - n);
                 click(self, background, ModifiersState::CONTROL);
-                let soft = |app: &App| app.doc.mesh().mask.iter().filter(|&&m| m > 10 && m < 245).count();
+                let soft = |app: &App| app.session.doc.mesh().mask.iter().filter(|&&m| m > 10 && m < 245).count();
                 let s0 = soft(self);
                 let ms = click(self, centre, ModifiersState::CONTROL);
                 t.costs.push(("blur (Ctrl + click model)", ms));
@@ -7236,9 +7179,9 @@ impl App {
             }
             // The mask follows a level change and comes back unchanged.
             4 => {
-                let level = self.doc.active();
+                let level = self.session.doc.active();
                 if level > 0 {
-                    let mask = self.doc.mesh().mask.clone();
+                    let mask = self.session.doc.mesh().mask.clone();
                     let t0 = Instant::now();
                     self.set_level(level - 1);
                     let down = t0.elapsed().as_secs_f32() * 1000.0;
@@ -7248,7 +7191,7 @@ impl App {
                     t.costs.push(("level down with the mask", down));
                     t.costs.push(("level up with the mask", up));
                     // Blurred values do not survive the round trip exactly: even vertices do.
-                    let same = self.doc.mesh().mask.len() == mask.len();
+                    let same = self.session.doc.mesh().mask.len() == mask.len();
                     check(t, "the mask follows D / Shift + D", same && masked(self) > 0);
                 }
                 next(t);
@@ -7263,7 +7206,7 @@ impl App {
                     self.cursor_moved(centre + Vec2::new(0.2 * vp.y, 0.0) * (k as f32 / 5.0), false);
                 } else if k == 6 {
                     self.left_release();
-                    t.before = self.doc.mesh().positions.clone();
+                    t.before = self.session.doc.mesh().positions.clone();
                     t.press = self.project(self.action_line.unwrap().mid());
                     self.cursor_moved(t.press, false);
                     self.left_press(false, false);
@@ -7279,7 +7222,7 @@ impl App {
                 } else if k == 68 {
                     t.costs.push(("masked move release frame", dt));
                 } else {
-                    let mesh = self.doc.mesh();
+                    let mesh = self.session.doc.mesh();
                     let (mut held, mut moved) = (0.0f32, 0.0f32);
                     for ((p, q), &m) in t.before.iter().zip(&mesh.positions).zip(&mesh.mask) {
                         let d = (*p - *q).length();
@@ -7308,17 +7251,17 @@ impl App {
                 } else if k == 2 {
                     self.left_release();
                     self.modifiers = ModifiersState::empty();
-                    check(t, "Ctrl + drag on the background clears", self.doc.mesh().mask.is_empty());
+                    check(t, "Ctrl + drag on the background clears", self.session.doc.mesh().mask.is_empty());
                 } else if k < 9 {
                     // Clear, move, blur, invert, invert, stroke.
                     self.pending_undo = true;
                 } else if k == 10 {
-                    let err = self.doc.mesh().positions.iter().zip(&t.original).map(|(p, q)| (*p - *q).length()).fold(0.0f32, f32::max);
+                    let err = self.session.doc.mesh().positions.iter().zip(&t.original).map(|(p, q)| (*p - *q).length()).fold(0.0f32, f32::max);
                     check(t, &format!("six undos restore positions ({err:.1e}) and the empty mask"), err < 1e-4 && masked(self) == 0);
                     let avg = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
                     log::info!(
                         "selftest-mask: level {} ({} vertices): frame {:.2} ms without a mask, {:.2} ms with it shown, {:.2} ms dragging a masked move; mask dab {:.2} ms avg",
-                        self.doc.active(),
+                        self.session.doc.active(),
                         fmt_count(self.mesh().vertex_count()),
                         avg(&t.idle),
                         avg(&t.shaded),
@@ -7358,7 +7301,7 @@ impl App {
             self.canvas_rect.height(),
         ];
         let (x, y) = (self.cursor.x.max(0.0) as u32, self.cursor.y.max(0.0) as u32);
-        let active = self.active_tool as u32 + 1;
+        let active = self.session.active_tool as u32 + 1;
         let id = self.gfx.as_mut()?.pick(x, y, viewport, active, &parked);
         (id as usize).checked_sub(1)
     }
@@ -7368,30 +7311,30 @@ impl App {
         if self.job_blocks("Divide") || self.busy() {
             return;
         }
-        if !self.doc.layers.list.is_empty() {
+        if !self.session.doc.layers.list.is_empty() {
             self.workspace.notify("Bake or delete the layers before Divide · Mesh › Layers");
             return;
         }
-        if !self.doc.can_divide() {
+        if !self.session.doc.can_divide() {
             self.workspace.notify(format!(
                 "Next level would have {} vertices, over the budget of {}",
-                fmt_count(self.doc.next_vertex_count()),
-                fmt_count(self.doc.budget)
+                fmt_count(self.session.doc.next_vertex_count()),
+                fmt_count(self.session.doc.budget)
             ));
             return;
         }
-        if let Some(why) = self.doc.divide_blocker() {
+        if let Some(why) = self.session.doc.divide_blocker() {
             self.workspace.notify(format!("Divide: the mesh {why}"));
             return;
         }
         let t = Instant::now();
-        self.doc.divide_with(self.workspace.subdiv_smt, self.workspace.subdiv_suv);
+        self.session.doc.divide_with(self.workspace.subdiv_smt, self.workspace.subdiv_suv);
         let ms = t.elapsed().as_secs_f32() * 1000.0;
-        self.history.push(UndoStep::Divide(None));
+        self.session.history.push(UndoStep::Divide(None));
         self.show_active_level();
         self.status = format!(
             "Level {}: {} vertices, divided in {:.0} ms",
-            self.doc.active(),
+            self.session.doc.active(),
             fmt_count(self.mesh().vertex_count()),
             ms
         );
@@ -7400,21 +7343,21 @@ impl App {
 
     /// Show another subdivision level (ZBrush: D up, Shift + D down).
     fn set_level(&mut self, level: usize) {
-        if self.busy() || level == self.doc.active() || level > self.doc.top() {
+        if self.busy() || level == self.session.doc.active() || level > self.session.doc.top() {
             return;
         }
-        if self.doc.layers.rec.is_some() {
+        if self.session.doc.layers.rec.is_some() {
             self.workspace.notify("A layer is recording · stop REC to change the level (layers live on the highest one)");
             return;
         }
         let t = Instant::now();
-        self.doc.set_active(level);
+        self.session.doc.set_active(level);
         let ms = t.elapsed().as_secs_f32() * 1000.0;
         self.show_active_level();
         self.status = format!(
             "Level {} of {}: {} vertices ({:.1} ms)",
-            self.doc.active(),
-            self.doc.top(),
+            self.session.doc.active(),
+            self.session.doc.top(),
             fmt_count(self.mesh().vertex_count()),
             ms
         );
@@ -7424,27 +7367,27 @@ impl App {
     /// Point the renderer at the active level after it changed. If the level does not fit
     /// in GPU memory, the highest level below it that does is shown instead.
     fn show_active_level(&mut self) {
-        let wanted = self.doc.active();
+        let wanted = self.session.doc.active();
         if let Some(gfx) = self.gfx.as_mut() {
             // A stack built afresh (Wedge, its undo, Del Lower) has none of the cached levels.
-            if gfx.generation != self.doc.generation {
+            if gfx.generation != self.session.doc.generation {
                 gfx.clear_levels();
-                gfx.generation = self.doc.generation;
+                gfx.generation = self.session.doc.generation;
             }
-            gfx.truncate_levels(self.doc.count());
-            if !gfx.show_level(self.doc.mesh_mut(), wanted) {
+            gfx.truncate_levels(self.session.doc.count());
+            if !gfx.show_level(self.session.doc.mesh_mut(), wanted) {
                 let mut level = wanted;
                 while level > 0 {
                     level -= 1;
-                    self.doc.set_active(level);
-                    if gfx.show_level(self.doc.mesh_mut(), level) {
+                    self.session.doc.set_active(level);
+                    if gfx.show_level(self.session.doc.mesh_mut(), level) {
                         break;
                     }
                 }
                 let msg = format!(
                     "Level {wanted} ({} vertices) does not fit in GPU memory · showing level {}",
-                    fmt_count(self.doc.vertex_counts()[wanted]),
-                    self.doc.active()
+                    fmt_count(self.session.doc.vertex_counts()[wanted]),
+                    self.session.doc.active()
                 );
                 log::warn!("{msg}");
                 self.workspace.notify(msg);
@@ -7533,7 +7476,7 @@ impl App {
         let r = vp.y * 0.33;
         let mut report = Vec::new();
         for (kind, radius, strength, invert, path) in scripts {
-            self.brush = Brush {
+            self.session.brush = Brush {
                 kind,
                 radius,
                 strength, ..Brush::default() };
@@ -7553,7 +7496,7 @@ impl App {
                     self.apply_stroke();
                 }
             }
-            if let Some(s) = &self.stroke {
+            if let Some(s) = &self.session.stroke {
                 dabs = s.dabs;
                 count = s.last_count;
             }
@@ -7566,7 +7509,7 @@ impl App {
             ));
         }
         self.modifiers = ModifiersState::empty();
-        self.brush = Brush::default();
+        self.session.brush = Brush::default();
         report
     }
 
@@ -7599,29 +7542,9 @@ impl App {
         self.camera.ray(p.x, p.y, vp.x, vp.y)
     }
 
-    /// Where the stroke goes next, in window pixels: the cursor, or with LazyMouse the
-    /// brush point pulled along behind it on a string of LazyRadius (it stays put while the
-    /// cursor moves inside the string). The points from the last one reached to it, a few
-    /// pixels apart, so a fast stroke leaves no gaps (Stroke › Spacing thins the dabs).
-    fn stroke_path(&mut self) -> Vec<Vec2> {
-        let target = match self.lazy_point.as_mut() {
-            Some(lazy) => {
-                let d = self.cursor - *lazy;
-                let r = self.workspace.lazy_radius * self.scale;
-                if d.length() > r {
-                    *lazy += d * ((d.length() - r) / d.length());
-                }
-                *lazy
-            }
-            None => self.cursor,
-        };
-        let from = std::mem::replace(&mut self.stroke_from, target);
-        let steps = ((target.distance(from) / 3.0).ceil() as usize).clamp(1, 96);
-        (1..=steps).map(|k| from.lerp(target, k as f32 / steps as f32)).collect()
-    }
 
     fn effective_brush(&self) -> Brush {
-        let mut b = self.brush;
+        let mut b = self.session.brush;
         if !b.sculpt || b.kind==BrushKind::Paint {
             b.kind=BrushKind::Paint;b.sculpt=false;
         }
@@ -7633,131 +7556,93 @@ impl App {
         b
     }
 
+    /// Show the session's messages in the notification strip.
+    fn drain_notices(&mut self) {
+        for text in self.session.take_notices() {
+            self.workspace.notify(text);
+        }
+    }
+
     fn begin_stroke(&mut self) {
+        let t = Instant::now();
         // Local: the view will turn about where this stroke starts.
         let (o, d) = self.cursor_ray();
         if let Some(h) = self.mesh().raycast(o, d) {
             self.local_pivot = Some(h.point);
         }
-        self.stroke_brush = self.effective_brush();
-        let gpu = self.gfx.is_some() && self.stroke_brush.kind.gpu_drag();
-        // Alt is ZBrush's alternate (ZSub) modifier.
-        let invert = self.modifiers.alt_key() ^ self.workspace.subtract;
-        let symmetry = self.sculpt_symmetry();
-        log::trace!("stroke {:?} invert={invert} symmetry={}", self.stroke_brush.kind, symmetry.label());
+        let brush = self.effective_brush();
         let mut assets = self.workspace.assets.clone();
         assets.spotlight = self.spotlight_projector();
-        self.stroke = Some(
-            Stroke::begin(invert, gpu, symmetry)
-                .with_assets(assets)
-                .with_spacing(self.workspace.spacing)
-                .with_morph(self.morph_target()),
-        );
-        if self.stroke_brush.kind == BrushKind::Morph && self.morph_target().is_none() {
-            self.workspace.notify("Morph brush: no Morph Target for this level · Mesh › Morph Target › StoreMT");
-        }
-        self.stroke_from = self.cursor;
-        // LazyMouse trails sculpt and paint brushes; drag brushes follow the cursor.
-        self.lazy_point = (self.workspace.lazy_mouse && !self.stroke_brush.kind.is_drag()).then_some(self.cursor);
-        // DragRect / DragDot (Stroke): one stamp, placed and sized (or slid) by the drag.
-        let kind = self.brush.kind;
-        self.drag_stamp = match self.workspace.stroke_mode(kind) {
-            "DragRect" | "DragDot" if self.stroke_brush.kind == kind => {
-                let (o, d) = self.cursor_ray();
-                let under = self.doc.mesh().raycast(o, d).map(|h| (h.point, h.normal));
-                Some((self.workspace.stroke_mode(kind) == "DragRect", self.cursor, under))
-            }
-            _ => None,
+        let settings = session::StrokeSettings {
+            // Alt is ZBrush's alternate (ZSub) modifier.
+            invert: self.modifiers.alt_key() ^ self.workspace.subtract,
+            symmetry: self.sculpt_symmetry(),
+            gpu_grab: self.gfx.is_some(),
+            assets,
+            spacing: self.workspace.spacing,
+            lazy_radius: self.workspace.lazy_mouse.then_some(self.workspace.lazy_radius * self.scale),
+            drag_stamp: match self.workspace.stroke_mode(self.session.brush.kind) {
+                "DragRect" => Some(true),
+                "DragDot" => Some(false),
+                _ => None,
+            },
+            sculptris_detail: self.workspace.sculptris.then_some(self.workspace.sculptris_detail),
         };
-        if self.drag_stamp.is_some() {
-            self.lazy_point = None;
-        }
-        self.begin_sculptris();
-        self.apply_stroke();
+        let first = self.session.stroke_pending.take().unwrap_or_else(|| self.at_pressure(brush));
+        let (size, origin, cursor) = (self.viewport(), self.canvas_origin(), self.cursor);
+        let view = session::View { camera: &self.camera, size, origin };
+        let step = self.session.stroke_begin(&view, cursor, brush, first, settings);
+        self.after_stroke_step(step, t);
     }
 
-    /// Sculptris Pro, at the start of a stroke that can use it: keep the subtool for undo.
-    fn begin_sculptris(&mut self) {
-        self.sculptris_before = None;
-        self.sculptris_changed = false;
-        self.sculptris_at.clear();
-        let kind = self.stroke_brush.kind;
-        if !self.workspace.sculptris || !Stroke::retessellates(kind) || self.drag_stamp.is_some() || !self.stroke_brush.sculpt {
-            return;
+    /// Draw what a stroke step did: Sculptris Pro's new topology, the hover point, a GPU
+    /// grab, the LazyMouse string, and the timings.
+    fn after_stroke_step(&mut self, step: session::StrokeStep, t: Instant) {
+        self.drain_notices();
+        if let Some(r) = step.retessellated {
+            self.upload_retessellated(r);
         }
-        if self.doc.count() > 1 {
-            self.workspace.notify("Sculptris Pro needs a subtool without subdivision levels · Del Lower first; this stroke sculpts as usual".to_string());
-            return;
+        if step.hover.is_some() {
+            self.hover = step.hover;
         }
-        if !self.doc.layers.list.is_empty() {
-            self.workspace.notify("Sculptris Pro: bake or delete the layers first · Mesh › Layers; this stroke sculpts as usual".to_string());
-            return;
+        if self.session.drag_stamp.is_none() {
+            let scale = self.scale;
+            let cursor = self.cursor;
+            self.workspace.lazy_line = self.session.lazy_point.map(|l| {
+                let (a, b) = (l / scale, cursor / scale);
+                (egui::pos2(a.x, a.y), egui::pos2(b.x, b.y))
+            });
+            // Hand a GPU grab to the renderer: buffers once, then one delta per frame.
+            if let (Some(stroke), Some(gfx)) = (self.session.stroke.as_mut(), self.gfx.as_mut()) {
+                if !gfx.gpu_grab_active() {
+                    if let Some(setup) = stroke.gpu_grab_setup() {
+                        let flags = self.session.doc.mesh().normal_flags(setup.chunks);
+                        gfx.begin_gpu_grab(setup, flags);
+                    }
+                }
+                if let Some(delta) = stroke.take_gpu_delta() {
+                    gfx.gpu_grab_delta(delta);
+                }
+            }
+            if let Some(s) = &self.session.stroke {
+                self.last_dab_count = s.last_count;
+            }
         }
-        self.sculptris_capped = false;
-        self.sculptris_before = Some(Box::new(sculptris::Before::of(self.doc.mesh())));
-        let mesh = self.doc.mesh();
-        self.sculptris_track = ((0..mesh.chunks.len() as u32).map(Some).collect(), (0..mesh.vertex_count() as u32).collect());
+        self.stroke_ms = t.elapsed().as_secs_f32() * 1000.0;
     }
 
-    /// Sculptris Pro before the dabs at `path`: retessellate around where they land (and
-    /// their symmetry images) when the brush has moved on from the last pass.
-    fn sculptris_pass(&mut self, path: &[Vec2], radius: f32) {
-        // Past this many vertices Sculptris Pro stops adding (sculpting goes on), so a long
-        // session at the highest Detail cannot outgrow memory.
-        const MAX_VERTICES: usize = 8_000_000;
-        if self.doc.mesh().vertex_count() > MAX_VERTICES {
-            if !self.sculptris_capped {
-                self.sculptris_capped = true;
-                self.workspace.notify(format!("Sculptris Pro stops adding past {} vertices · lower Detail or ZRemesher first", fmt_count(MAX_VERTICES)));
-            }
-            return;
-        }
-        let hits: Vec<Vec3> = path
-            .iter()
-            .filter_map(|&p| {
-                let (o, d) = self.ray_at(p);
-                self.doc.mesh().raycast(o, d).map(|h| h.point)
-            })
-            .collect();
-        let fresh = hits.iter().any(|h| self.sculptris_at.iter().all(|c| c.distance(*h) > radius * 0.3));
-        if !fresh {
-            return;
-        }
-        let images = self.stroke.as_ref().unwrap().symmetry_images();
-        let centres: Vec<Vec3> = hits.iter().flat_map(|&h| images.of(h)).collect();
-        let target = sculptris::target_edge(radius, self.workspace.sculptris_detail);
-        self.sculptris_at = hits;
-        let t = Instant::now();
-        let Some((mesh, stats, origin, carried)) = sculptris::retessellated_tracked(self.doc.mesh(), &centres, radius * 1.15, target, &self.sculptris_track.1) else {
-            return;
-        };
-        let chunks: Vec<Option<u32>> = origin.iter().map(|o| o.and_then(|c| self.sculptris_track.0[c as usize])).collect();
-        self.sculptris_track = (chunks, carried);
-        if let Some(s) = self.stroke.as_mut() {
-            s.rebase();
-        }
-        // What the GPU copy must take again: vertices from the first chunk that changed,
-        // triangles from the first that differs.
-        let old = self.doc.mesh();
-        let verts = old.chunks.iter().zip(&mesh.chunks).position(|(a, b)| a.vert_end != b.vert_end).map_or(old.vertex_count().min(mesh.vertex_count()), |c| old.chunks[c].vert_start as usize);
-        let verts = (0..verts).into_par_iter().find_first(|&v| old.positions[v] != mesh.positions[v]).unwrap_or(verts);
-        let shared = old.indices.len().min(mesh.indices.len());
-        let tris = (0..shared).into_par_iter().find_first(|&i| old.indices[i] != mesh.indices[i]).unwrap_or(shared) / 3;
-        let generation = self.doc.generation;
-        let budget = self.doc.budget;
-        let frozen = self.doc.frozen.take();
-        self.doc = Multires::new(mesh, budget);
-        self.doc.frozen = frozen;
-        self.sculptris_changed = true;
-        let written = self.gfx.as_mut().is_some_and(|gfx| gfx.generation == generation && gfx.rewrite_from(self.doc.mesh_mut(), verts, tris, true));
+    /// Sculptris Pro rebuilt the mesh: rewrite the GPU copy from where it changed, or upload
+    /// it afresh with room to grow.
+    fn upload_retessellated(&mut self, r: session::Retessellated) {
+        let written = self.gfx.as_mut().is_some_and(|gfx| gfx.generation == r.generation && gfx.rewrite_from(self.session.doc.mesh_mut(), r.verts, r.tris, true));
         if let Some(gfx) = self.gfx.as_mut() {
             if written {
-                gfx.generation = self.doc.generation;
+                gfx.generation = self.session.doc.generation;
             } else {
                 // Afresh, with room to grow so the next passes write in place.
                 gfx.clear_levels();
-                gfx.generation = self.doc.generation;
-                let mesh = self.doc.mesh_mut();
+                gfx.generation = self.session.doc.generation;
+                let mesh = self.session.doc.mesh_mut();
                 let (n, t, c) = (mesh.vertex_count(), mesh.triangle_count(), mesh.chunks.len());
                 let room = render::Room { verts: n + (n / 4).max(1 << 16), tris: t + (t / 4).max(1 << 17), chunks: c + (c / 4).max(64) };
                 if !gfx.upload_level_with_room(mesh, 0, room) {
@@ -7766,64 +7651,6 @@ impl App {
             }
         }
         self.update_hover();
-        log::debug!("sculptris: {stats:?} in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
-    }
-
-    /// Sculptris Pro at the end of a stroke that changed the mesh: one undo step that puts
-    /// the whole subtool back. Returns true when it took the stroke.
-    fn end_sculptris(&mut self) -> bool {
-        let Some(before) = self.sculptris_before.take() else {
-            return false;
-        };
-        let changed = std::mem::take(&mut self.sculptris_changed);
-        self.sculptris_at.clear();
-        if !changed {
-            return false;
-        }
-        if let Some(stroke) = self.stroke.take() {
-            let _ = stroke.end(self.doc.mesh_mut());
-        }
-        let tris = (before.idx.len() / 3, self.doc.mesh().triangle_count());
-        // Only the region the stroke changed is kept for undo.
-        // Only the chunks the stroke rebuilt (and the vertices it moved elsewhere) are kept
-        // for undo, and undo puts the layout back exactly.
-        let t = Instant::now();
-        let (origin, orig) = std::mem::take(&mut self.sculptris_track);
-        let step = match sculptris::stroke_undo(&before, self.doc.mesh(), &origin, &orig) {
-            Some(undo) => {
-                log::info!(
-                    "sculptris: undo keeps {:.1} MB (a full copy: {:.1} MB), {:.0} ms",
-                    undo.bytes() as f32 / 1e6,
-                    (before.pos.len() * 12 + before.idx.len() * 4) as f32 / 1e6,
-                    t.elapsed().as_secs_f32() * 1000.0
-                );
-                UndoStep::Region(Box::new(undo))
-            }
-            // Should not happen; a whole copy is always right.
-            None => {
-                log::warn!("sculptris: the stroke's undo is kept as a whole copy");
-                let mesh = SculptMesh::from_chunked(before.pos.clone(), before.idx.clone(), &before.ranges);
-                let mut doc = Multires::new(mesh, self.doc.budget);
-                {
-                    let m = doc.mesh_mut();
-                    m.mask = before.mask.clone();
-                    m.colors = before.colors.clone();
-                    if !before.groups.is_empty() {
-                        m.set_groups(before.groups.clone());
-                    }
-                    if !before.hidden.is_empty() {
-                        m.set_hidden(before.hidden.clone());
-                    }
-                }
-                UndoStep::Replace(Box::new(doc.pack()))
-            }
-        };
-        self.history.push(step);
-        self.history.name_last(self.stroke_brush.kind.name());
-        self.morph_targets.remove(&self.subtools[self.active_tool].id);
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
-        self.status = format!("Sculptris Pro: {} → {} triangles", fmt_count(tris.0), fmt_count(tris.1));
-        true
     }
 
     /// The pressure of the pen in use, or `None` once a mouse moves the pointer (kept up to
@@ -7896,98 +7723,23 @@ impl App {
 
     fn apply_stroke(&mut self) {
         let t = Instant::now();
-        let ray = self.cursor_ray();
-        let fwd = self.camera.forward();
         // Pen pressure per dab (drag brushes keep what they picked up with).
-        let brush = self.stroke_pending.take().unwrap_or_else(|| self.at_pressure(self.stroke_brush));
-        let Some(stroke) = self.stroke.as_mut() else {
-            return;
-        };
-        if let Some((rect, anchor, under)) = self.drag_stamp {
-            let mut brush = brush;
-            let (stamp, axis, ray) = if rect {
-                // DragRect: centred on the press, as wide as the drag, turned along it.
-                let Some((hit, normal)) = under else { return };
-                let drag = self.cursor - anchor;
-                if drag.length() < 2.0 {
-                    return;
-                }
-                brush.radius = drag.length() * self.camera.pixel_size_at(hit, self.viewport().y);
-                let axis = (self.camera.right() * drag.x - self.camera.up() * drag.y).normalize_or(Vec3::Y);
-                ((hit, normal), Some(axis), self.ray_at(anchor))
-            } else {
-                // DragDot: the stamp follows the pointer.
-                let ray = self.cursor_ray();
-                let Some(h) = self.doc.mesh().raycast(ray.0, ray.1) else { return };
-                ((h.point, h.normal), None, ray)
-            };
-            self.stroke_brush.radius = brush.radius;
-            self.hover = Some(stamp.0);
-            if let Some(stroke) = self.stroke.as_mut() {
-                stroke.restamp(self.doc.mesh_mut(), &brush, stamp.0, stamp.1, fwd, ray, axis);
-            }
-            self.stroke_ms = t.elapsed().as_secs_f32() * 1000.0;
-            return;
-        }
-        if stroke.grabbing() {
-            stroke.dab(
-                self.doc.mesh_mut(),
-                &self.stroke_brush,
-                Vec3::ZERO,
-                Vec3::Y,
-                fwd,
-                ray,
-            );
-        } else {
-            let path = self.stroke_path();
-            if self.sculptris_before.is_some() {
-                self.sculptris_pass(&path, brush.radius);
-            }
-            for p in path {
-                let ray = self.ray_at(p);
-                let Some(hit) = self.doc.mesh().raycast(ray.0, ray.1) else {
-                    continue;
-                };
-                self.hover = Some(hit.point);
-                if let Some(stroke) = self.stroke.as_mut() {
-                    stroke.dab(self.doc.mesh_mut(), &brush, hit.point, hit.normal, fwd, ray);
-                }
-            }
-            self.workspace.lazy_line = self.lazy_point.map(|l| {
-                let (a, b) = (l / self.scale, self.cursor / self.scale);
-                (egui::pos2(a.x, a.y), egui::pos2(b.x, b.y))
-            });
-        }
-        // Hand a GPU grab to the renderer: buffers once, then one delta per frame.
-        if let (Some(stroke), Some(gfx)) = (self.stroke.as_mut(), self.gfx.as_mut()) {
-            if !gfx.gpu_grab_active() {
-                if let Some(setup) = stroke.gpu_grab_setup() {
-                    let flags = self.doc.mesh().normal_flags(setup.chunks);
-                    gfx.begin_gpu_grab(setup, flags);
-                }
-            }
-            if let Some(delta) = stroke.take_gpu_delta() {
-                gfx.gpu_grab_delta(delta);
-            }
-        }
-        self.stroke_ms = t.elapsed().as_secs_f32() * 1000.0;
-        if let Some(s) = &self.stroke {
-            self.last_dab_count = s.last_count;
-        }
+        let brush = self.session.stroke_pending.take().unwrap_or_else(|| self.at_pressure(self.session.stroke_brush));
+        let (size, origin, cursor) = (self.viewport(), self.canvas_origin(), self.cursor);
+        let view = session::View { camera: &self.camera, size, origin };
+        let step = self.session.stroke_move(&view, cursor, brush);
+        self.after_stroke_step(step, t);
     }
 
     fn end_stroke(&mut self) {
-        if self.stroke_pending.is_some() {
+        if self.session.stroke_pending.is_some() {
             self.apply_stroke();
         }
-        self.end_sculptris();
-        if let Some(stroke) = self.stroke.take() {
-            let level = self.doc.active();
-            self.commit_stroke(stroke, level);
+        if let Some(status) = self.session.stroke_end() {
+            self.status = status;
         }
-        self.lazy_point = None;
+        self.drain_notices();
         self.workspace.lazy_line = None;
-        self.drag_stamp = None;
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.end_gpu_grab();
         }
@@ -7997,38 +7749,23 @@ impl App {
         if self.busy() || self.job_blocks("Fill Color") {
             return;
         }
-        let level = self.doc.active();
-        let before = paint::fill(self.doc.mesh_mut(), self.brush.color);
+        let level = self.session.doc.active();
+        let before = paint::fill(self.session.doc.mesh_mut(), self.session.brush.color);
         if before.is_empty() {
             return;
         }
-        let step = self.doc.finish_paint(level, before);
-        self.history.push(UndoStep::Paint(step));
-        self.history.name_last("Fill Color");
+        let step = self.session.doc.finish_paint(level, before);
+        self.session.history.push(UndoStep::Paint(step));
+        self.session.history.name_last("Fill Color");
         self.workspace.notify("Filled the active SubTool");
     }
 
-    /// One undo step for a finished stroke at `level`: its positions and its paint, named
-    /// after the brush in Edit › History.
     fn commit_stroke(&mut self, stroke: Stroke, level: usize) {
-        let name = self.stroke_brush.kind.name();
-        self.commit_stroke_named(stroke, level, name);
+        self.session.commit_stroke(stroke, level);
     }
 
-    /// [`commit_stroke`](Self::commit_stroke) under `name` in Edit › History.
-    fn commit_stroke_named(&mut self, mut stroke: Stroke, level: usize, name: &str) {
-        let paint=stroke.take_paint();
-        let mut steps=Vec::new();
-        if let Some(snapshot) = stroke.end(self.doc.mesh_mut()) {
-            let chunks = self.doc.finish_stroke(level, snapshot);
-            steps.push(UndoStep::Stroke { level, chunks });
-        }
-        if !paint.is_empty() {steps.push(UndoStep::Paint(self.doc.finish_paint(level,paint)));}
-        match steps.len() {
-            0=>return,1=>self.history.push(steps.pop().unwrap()),
-            _=>self.history.push(UndoStep::Steps(steps.into_iter().rev().collect())),
-        }
-        self.history.name_last(name);
+    fn commit_stroke_named(&mut self, stroke: Stroke, level: usize, name: &str) {
+        self.session.commit_stroke_named(stroke, level, name);
     }
 
     /// Undo (`by` < 0) or redo (`by` > 0) that many steps (Ctrl + Z / Ctrl + Shift + Z, or a
@@ -8039,9 +7776,9 @@ impl App {
         }
         for _ in 0..by.unsigned_abs() {
             let (can, map) = if by < 0 {
-                (self.history.can_undo(), self.history.next_undo_map())
+                (self.session.history.can_undo(), self.session.history.next_undo_map())
             } else {
-                (self.history.can_redo(), self.history.next_redo_map())
+                (self.session.history.can_redo(), self.session.history.next_redo_map())
             };
             if !can {
                 break;
@@ -8051,8 +7788,8 @@ impl App {
                 *place = place.mapped(&m);
             }
             let step = |app: &mut Self| {
-                let guides = &mut app.subtools[app.active_tool].guides;
-                app.history.step_with_guides(&mut app.doc, guides, by < 0);
+                let guides = &mut app.session.subtools[app.session.active_tool].guides;
+                app.session.history.step_with_guides(&mut app.session.doc, guides, by < 0);
             };
             if let Some(map) = map {
                 self.transform_doc(&map, step);
@@ -8061,7 +7798,7 @@ impl App {
             }
         }
         self.show_active_level();
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
         self.refresh_zmodel_hover();
     }
 
@@ -8072,7 +7809,7 @@ impl App {
         if self.zm_bridge.as_ref().is_some_and(|v| v.iter().any(|&i| i >= n)) {
             self.zm_bridge = None;
         }
-        if self.brush.kind.is_zmodeler() && self.zm_hover.is_some() {
+        if self.session.brush.kind.is_zmodeler() && self.zm_hover.is_some() {
             self.update_zmodel_hover();
         } else {
             self.zm_hover = None;
@@ -8091,7 +7828,7 @@ impl App {
 
     /// Why CurveTube cannot add geometry to the active subtool now, if it cannot.
     fn tube_refusal(&self) -> Option<&'static str> {
-        (self.doc.count() > 1).then_some(
+        (self.session.doc.count() > 1).then_some(
             "CurveTube adds geometry, which needs a subtool without subdivision levels · Del Lower first, or Append a subtool for it",
         )
     }
@@ -8107,8 +7844,8 @@ impl App {
     /// The applied curve, if it can still be bent: nothing edited since, and the same level
     /// of the same subtool shown. Otherwise it is let go.
     fn live_curve(&mut self) -> Option<&mut CurveTool> {
-        let edits = self.history.edits();
-        let (level, tool, vertices) = (self.doc.active(), self.active_tool, self.doc.mesh().vertex_count());
+        let edits = self.session.history.edits();
+        let (level, tool, vertices) = (self.session.doc.active(), self.session.active_tool, self.session.doc.mesh().vertex_count());
         let live = self
             .curve
             .as_ref()
@@ -8139,7 +7876,7 @@ impl App {
     /// goes on at the depth of the nearest point on it, so a tube can hang off the model.
     fn lay_curve(&self, path: &[Vec2], radius: f32, smooth: bool, free: bool) -> curve::Curve {
         let vp = self.viewport();
-        let (cam, mesh) = (&self.camera, self.doc.mesh());
+        let (cam, mesh) = (&self.camera, self.session.doc.mesh());
         let hit = |p: &Vec2| {
             let (o, d) = cam.ray(p.x, p.y, vp.x, vp.y);
             mesh.raycast(o, d).map(|h| (h.point, h.normal))
@@ -8219,11 +7956,11 @@ impl App {
         let (symmetry, assets) = (self.sculpt_symmetry(), self.workspace.assets.clone());
         let mut stroke = Stroke::begin(d.invert, false, symmetry).with_assets(assets.clone()).with_morph(self.morph_target());
         let (fwd, step) = (self.camera.forward(), d.brush.radius * self.workspace.curve_step);
-        apply_curve(&mut stroke, self.doc.mesh_mut(), &d.brush, &curve, fwd, step);
+        apply_curve(&mut stroke, self.session.doc.mesh_mut(), &d.brush, &curve, fwd, step);
         let base = stroke.position_snapshots().iter().cloned().collect();
         let base_paint = stroke.paint_snapshots().iter().cloned().collect();
         self.last_dab_count = stroke.last_count;
-        let level = self.doc.active();
+        let level = self.session.doc.active();
         self.commit_stroke(stroke, level);
         self.curve = Some(CurveTool {
             curve,
@@ -8232,9 +7969,9 @@ impl App {
             symmetry,
             assets,
             level,
-            tool: self.active_tool,
-            vertices: self.doc.mesh().vertex_count(),
-            edits: self.history.edits(),
+            tool: self.session.active_tool,
+            vertices: self.session.doc.mesh().vertex_count(),
+            edits: self.session.history.edits(),
             base,
             base_paint,
             bend: None,
@@ -8252,11 +7989,11 @@ impl App {
         for k in 1..images.len() {
             guide.append(&curve.transformed(&images, k));
         }
-        let guides = &mut self.subtools[self.active_tool].guides;
+        let guides = &mut self.session.subtools[self.session.active_tool].guides;
         let start = guides.len();
         guides.push(guide);
-        self.history.push(UndoStep::Guides { start, remove: 1, insert: Vec::new() });
-        self.history.name_last("Draw ZRemesher guide");
+        self.session.history.push(UndoStep::Guides { start, remove: 1, insert: Vec::new() });
+        self.session.history.name_last("Draw ZRemesher guide");
         self.status = format!("ZRemesherGuide: {} guide curves", guides.len());
     }
 
@@ -8269,7 +8006,7 @@ impl App {
     fn guide_under_cursor(&self) -> Option<usize> {
         let eye = self.camera.eye();
         let mut best: Option<(f32, usize)> = None;
-        for (k, g) in self.subtools[self.active_tool].guides.iter().enumerate() {
+        for (k, g) in self.session.subtools[self.session.active_tool].guides.iter().enumerate() {
             for piece in &g.pieces {
                 let mut previous = None;
                 for i in piece.clone() {
@@ -8292,35 +8029,35 @@ impl App {
         let Some(start) = self.guide_under_cursor() else {
             return false;
         };
-        let guides = &mut self.subtools[self.active_tool].guides;
+        let guides = &mut self.session.subtools[self.session.active_tool].guides;
         let guide = guides.remove(start);
-        self.history.push(UndoStep::Guides { start, remove: 0, insert: vec![guide] });
-        self.history.name_last("Delete ZRemesher guide");
+        self.session.history.push(UndoStep::Guides { start, remove: 0, insert: vec![guide] });
+        self.session.history.name_last("Delete ZRemesher guide");
         self.status = format!("ZRemesherGuide: deleted a guide · {} left", guides.len());
         true
     }
 
     fn clear_guides(&mut self) {
-        if self.busy() || self.subtools[self.active_tool].guides.is_empty() {
+        if self.busy() || self.session.subtools[self.session.active_tool].guides.is_empty() {
             return;
         }
-        let insert = std::mem::take(&mut self.subtools[self.active_tool].guides);
+        let insert = std::mem::take(&mut self.session.subtools[self.session.active_tool].guides);
         self.status = format!("ZRemesherGuide: deleted {} guides", insert.len());
-        self.history.push(UndoStep::Guides { start: 0, remove: 0, insert });
-        self.history.name_last("Delete all ZRemesher guides");
+        self.session.history.push(UndoStep::Guides { start: 0, remove: 0, insert });
+        self.session.history.name_last("Delete all ZRemesher guides");
     }
 
     /// The active subtool's guides on the canvas (logical pixels), in runs facing the
     /// camera, while ZRemesherGuide is the brush.
     fn guides_preview(&self) -> Vec<(Vec<egui::Pos2>, bool)> {
-        if !self.brush.kind.is_guide() || self.workspace.mode != Mode::Draw {
+        if !self.session.brush.kind.is_guide() || self.workspace.mode != Mode::Draw {
             return Vec::new();
         }
         let scale = self.scale;
         let hot = if self.modifiers.alt_key() { self.guide_under_cursor() } else { None };
         let eye = self.camera.eye();
         let mut out = Vec::new();
-        for (k, g) in self.subtools[self.active_tool].guides.iter().enumerate() {
+        for (k, g) in self.session.subtools[self.session.active_tool].guides.iter().enumerate() {
             for piece in &g.pieces {
                 let mut run = Vec::new();
                 for i in piece.clone() {
@@ -8345,12 +8082,12 @@ impl App {
     /// The polygon view of the active subtool, made afresh when its topology changed since
     /// ZModeler last made it, and with the mesh's positions (sculpting may have moved them).
     fn zmodel_view(&mut self) -> &ZModel {
-        let mesh = self.doc.mesh();
-        let fresh = self.zmodel.as_ref().is_some_and(|z| z.generation == self.doc.generation && z.face_of.len() == mesh.triangle_count());
+        let mesh = self.session.doc.mesh();
+        let fresh = self.zmodel.as_ref().is_some_and(|z| z.generation == self.session.doc.generation && z.face_of.len() == mesh.triangle_count());
         if !fresh {
             let (poly, face_of) = zmodeler::PolyMesh::from_mesh(mesh);
             let vmap = (0..mesh.vertex_count() as u32).collect();
-            self.zmodel = Some(ZModel { poly, face_of, vmap, generation: self.doc.generation });
+            self.zmodel = Some(ZModel { poly, face_of, vmap, generation: self.session.doc.generation });
         }
         let z = self.zmodel.as_mut().unwrap();
         for (i, &v) in z.vmap.iter().enumerate() {
@@ -8364,11 +8101,11 @@ impl App {
     /// What ZModeler would act on under the cursor: a point within 9 pixels, else an edge
     /// within 7, else the polygon.
     fn zmodel_hover(&mut self) -> Option<zmodeler::Hover> {
-        if self.doc.count() > 1 {
+        if self.session.doc.count() > 1 {
             return None;
         }
         let (o, d) = self.cursor_ray();
-        let hit = self.doc.mesh().raycast(o, d);
+        let hit = self.session.doc.mesh().raycast(o, d);
         if self.retopo_live() && let Some(feature) = self.retopo_feature_at_cursor() {
             return Some(feature);
         }
@@ -8403,12 +8140,12 @@ impl App {
 
     /// ZModeler press: start the action of what is under the cursor.
     fn begin_zmodel(&mut self) {
-        if self.doc.count() > 1 {
+        if self.session.doc.count() > 1 {
             self.workspace.notify("ZModeler works on a subtool without subdivision levels · Del Lower first".to_string());
             return;
         }
         let Some(hover) = self.zmodel_hover() else { return };
-        let before = Box::new(self.doc.pack_copy());
+        let before = Box::new(self.session.doc.pack_copy());
         let at = self.canvas_cursor();
         let view_size = self.viewport();
         let camera = self.camera.clone();
@@ -8458,16 +8195,16 @@ impl App {
     /// Show the polygons `poly` as the active subtool (during a ZModeler drag).
     fn show_zmodel(&mut self, poly: zmodeler::PolyMesh) {
         let (mesh, face_of, vmap) = poly.to_mesh();
-        let budget = self.doc.budget;
-        let frozen = self.doc.frozen.take();
-        self.doc = Multires::new(mesh, budget);
-        self.doc.frozen = frozen;
-        self.zmodel = Some(ZModel { poly, face_of, vmap, generation: self.doc.generation });
+        let budget = self.session.doc.budget;
+        let frozen = self.session.doc.frozen.take();
+        self.session.doc = Multires::new(mesh, budget);
+        self.session.doc.frozen = frozen;
+        self.zmodel = Some(ZModel { poly, face_of, vmap, generation: self.session.doc.generation });
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
         self.show_active_level();
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
     }
 
     /// How far along the edge from `a` to `b` the point nearest the ray through window
@@ -8496,7 +8233,7 @@ impl App {
         let len = delta.length();
         let ws = &self.workspace;
         let b = &d.base;
-        let bounds = self.doc.bounds();
+        let bounds = self.session.doc.bounds();
         let reach = (bounds.max - bounds.min).length().max(1e-3);
         match d.hover {
             Hover::Poly(_) => match ws.zm_poly {
@@ -9022,7 +8759,7 @@ impl App {
                 }
             }
             ZResult::Mesh(poly) => {
-                let same = self.zmodel.as_ref().is_some_and(|z| z.generation == self.doc.generation && z.poly.pos.len() == poly.pos.len() && z.poly.groups == poly.groups && z.poly.faces == poly.faces);
+                let same = self.zmodel.as_ref().is_some_and(|z| z.generation == self.session.doc.generation && z.poly.pos.len() == poly.pos.len() && z.poly.groups == poly.groups && z.poly.faces == poly.faces);
                 let pos1 = poly.pos.clone();
                 if !same || !self.zmodel_set_positions(&pos1) {
                     self.show_zmodel(poly);
@@ -9057,12 +8794,12 @@ impl App {
     /// upload and new normals, as a brush stroke does. False when the polygons shown are
     /// not those (the caller rebuilds).
     fn zmodel_set_positions(&mut self, pos: &[Vec3]) -> bool {
-        let generation = self.doc.generation;
+        let generation = self.session.doc.generation;
         let Some(z) = self.zmodel.as_mut() else { return false };
-        if z.poly.pos.len() != pos.len() || z.generation != generation || self.doc.count() != 1 {
+        if z.poly.pos.len() != pos.len() || z.generation != generation || self.session.doc.count() != 1 {
             return false;
         }
-        let mesh = self.doc.mesh_mut();
+        let mesh = self.session.doc.mesh_mut();
         let starts: Vec<u32> = mesh.chunks.iter().map(|c| c.vert_start).collect();
         let mut dirty: Vec<u32> = Vec::new();
         for (i, (&new, old)) in pos.iter().zip(z.poly.pos.iter_mut()).enumerate() {
@@ -9079,7 +8816,7 @@ impl App {
         dirty.dedup();
         if !dirty.is_empty() {
             mesh.finish_edit(&dirty);
-            self.subtools[self.active_tool].bounds = self.doc.bounds();
+            self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
         }
         true
     }
@@ -9122,7 +8859,7 @@ impl App {
         // then drag them.
         let transpose = matches!((d.hover, self.workspace.zm_poly), (Hover::Poly(_), PolyAction::Transpose)) || matches!((d.hover, self.workspace.zm_edge), (Hover::Edge(..), EdgeAction::Transpose));
         if transpose && d.handle.is_none() {
-            self.zm_aim = Some(ZAim { hover: d.hover, points: d.points, place: d.place, generation: self.doc.generation });
+            self.zm_aim = Some(ZAim { hover: d.hover, points: d.points, place: d.place, generation: self.session.doc.generation });
             self.workspace.notify("Transpose: drag the gizmo's handles to move, scale or turn it · click elsewhere to aim it there".to_string());
             return;
         }
@@ -9151,16 +8888,16 @@ impl App {
         if let Some(handle) = d.handle {
             // The gizmo stays on what it moved: carried along and turned with it.
             let map = gizmo::drag_map(&self.view(), &d.place, handle, d.press - self.canvas_origin(), self.canvas_cursor());
-            let generation = self.doc.generation;
+            let generation = self.session.doc.generation;
             if let Some(aim) = self.zm_aim.as_mut() {
                 aim.place = d.place.mapped(&map);
                 aim.generation = generation;
             }
         }
         self.zm_bridge = None;
-        self.history.push(UndoStep::Replace(d.before));
-        self.history.name_last(&d.label);
-        self.morph_targets.remove(&self.subtools[self.active_tool].id);
+        self.session.history.push(UndoStep::Replace(d.before));
+        self.session.history.name_last(&d.label);
+        self.session.morph_targets.remove(&self.session.subtools[self.session.active_tool].id);
         self.status = format!("{}: {} polygons", d.label, fmt_count(self.zmodel.as_ref().map_or(0, |z| z.poly.faces.len())));
         self.update_zmodel_hover();
     }
@@ -9174,7 +8911,7 @@ impl App {
             zmodeler::Hover::Edge(..) => self.workspace.zm_edge == zmodeler::EdgeAction::Transpose,
             zmodeler::Hover::Point(_) => false,
         };
-        (on && aim.generation == self.doc.generation && self.brush.kind.is_zmodeler() && self.workspace.mode == Mode::Draw && self.doc.count() == 1).then_some(aim)
+        (on && aim.generation == self.session.doc.generation && self.session.brush.kind.is_zmodeler() && self.workspace.mode == Mode::Draw && self.session.doc.count() == 1).then_some(aim)
     }
 
     /// A ZModeler press on a handle of Transpose's gizmo: the aimed points start to
@@ -9184,7 +8921,7 @@ impl App {
         let press = self.canvas_cursor();
         let Some(handle) = gizmo::hit(&self.view(), &aim.place, press) else { return false };
         let (hover, points, place) = (aim.hover, aim.points.clone(), aim.place);
-        let before = Box::new(self.doc.pack_copy());
+        let before = Box::new(self.session.doc.pack_copy());
         let base = self.zmodel_view().poly.clone();
         let label = format!("ZModeler Transpose {}", if matches!(hover, zmodeler::Hover::Poly(_)) { self.workspace.zm_target.name() } else { "Edge" });
         self.zm_drag = Some(ZDrag {
@@ -9210,14 +8947,14 @@ impl App {
 
     /// Keep what ZModeler would act on under the cursor up to date.
     fn update_zmodel_hover(&mut self) {
-        let on = self.brush.kind.is_zmodeler() && self.workspace.mode == Mode::Draw && !self.busy() && !self.in_canvas_border();
+        let on = self.session.brush.kind.is_zmodeler() && self.workspace.mode == Mode::Draw && !self.busy() && !self.in_canvas_border();
         self.zm_hover = if on { self.zmodel_hover() } else { None };
     }
 
     /// Insert Mesh press on the model: the mesh goes in there at Draw Size. With
     /// subdivision levels it says why it cannot.
     fn begin_insert(&mut self) {
-        if self.doc.count() > 1 {
+        if self.session.doc.count() > 1 {
             self.workspace.notify("Insert Mesh adds geometry, which needs a subtool without subdivision levels · Del Lower first, or Append a subtool for it".to_string());
             return;
         }
@@ -9232,7 +8969,7 @@ impl App {
             at: hit.point,
             normal,
             press: self.cursor,
-            radius: self.brush.radius,
+            radius: self.session.brush.radius,
             group: mesh.max_group().saturating_add(1),
             edge: insert_mesh::mean_edge(mesh),
             shape: self.workspace.insert_shape,
@@ -9251,7 +8988,7 @@ impl App {
         let segments = insert_mesh::segments_for(d.shape, d.radius, d.edge);
         let part = insert_mesh::inserted(d.shape, segments, d.at, d.normal, d.radius, d.symmetry, d.group);
         let keep = d.keep;
-        self.doc.swap_part_in_place(keep, Some(&part));
+        self.session.doc.swap_part_in_place(keep, Some(&part));
         self.show_swapped_part(keep);
     }
 
@@ -9282,12 +9019,12 @@ impl App {
         let n = self.mesh().vertex_count();
         let mut mask = vec![255u8; d.keep.verts];
         mask.resize(n, 0);
-        crate::mask::replace(self.doc.mesh_mut(), mask);
-        self.history.push(UndoStep::Steps(vec![
+        crate::mask::replace(self.session.doc.mesh_mut(), mask);
+        self.session.history.push(UndoStep::Steps(vec![
             UndoStep::Part { keep: d.keep, part: None },
             UndoStep::Mask { level: 0, data: crate::mask::MaskData::Whole(d.mask) },
         ]));
-        self.history.name_last(&format!("Insert {}", d.shape.short()));
+        self.session.history.name_last(&format!("Insert {}", d.shape.short()));
         // A live CurveTube curve lets go: its part is no longer the last.
         self.curve = None;
         self.update_hover();
@@ -9310,8 +9047,8 @@ impl App {
             return;
         };
         let added = part.vertex_count();
-        self.doc.swap_part_in_place(keep, Some(&part));
-        self.history.push(UndoStep::Part { keep, part: None });
+        self.session.doc.swap_part_in_place(keep, Some(&part));
+        self.session.history.push(UndoStep::Part { keep, part: None });
         self.show_swapped_part(keep);
         self.curve = Some(CurveTool {
             curve,
@@ -9320,9 +9057,9 @@ impl App {
             symmetry,
             assets: self.workspace.assets.clone(),
             level: 0,
-            tool: self.active_tool,
+            tool: self.session.active_tool,
             vertices: self.mesh().vertex_count(),
-            edits: self.history.edits(),
+            edits: self.session.history.edits(),
             base: Default::default(),
             base_paint: Default::default(),
             bend: None,
@@ -9348,8 +9085,8 @@ impl App {
         tube.shape = shape;
         let part = curve_tube::tubes(&c.curve, shape, c.symmetry, tube.group);
         let keep = tube.keep;
-        self.doc.swap_part_in_place(keep, part.as_ref());
-        let vertices = self.doc.mesh().vertex_count();
+        self.session.doc.swap_part_in_place(keep, part.as_ref());
+        let vertices = self.session.doc.mesh().vertex_count();
         self.curve.as_mut().unwrap().vertices = vertices;
         self.show_swapped_part(keep);
     }
@@ -9358,12 +9095,12 @@ impl App {
     /// part is written to the GPU while its buffers have room; otherwise the level is
     /// uploaded afresh with room for more (so the next tubes and bends go in place).
     fn show_swapped_part(&mut self, keep: mesh::Extent) {
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
         let Some(gfx) = self.gfx.as_mut() else {
             return self.update_hover();
         };
-        let generation = self.doc.generation;
-        let mesh = self.doc.mesh_mut();
+        let generation = self.session.doc.generation;
+        let mesh = self.session.doc.mesh_mut();
         if gfx.generation == generation && gfx.swap_tail(mesh, keep) {
             return self.update_hover();
         }
@@ -9386,13 +9123,13 @@ impl App {
     /// A live CurveTube follows Draw Size, Tube taper and Tube sides while CurveTube is the
     /// brush (ZBrush: change the size to update the curve's mesh).
     fn follow_tube_settings(&mut self) {
-        if self.busy() || !self.brush.kind.is_insert() {
+        if self.busy() || !self.session.brush.kind.is_insert() {
             return;
         }
         let Some(tube) = self.live_curve().and_then(|c| c.tube) else {
             return;
         };
-        let shape = self.tube_shape(self.brush.radius);
+        let shape = self.tube_shape(self.session.brush.radius);
         if shape != tube.shape {
             self.rebuild_tube(None, shape);
         }
@@ -9420,7 +9157,7 @@ impl App {
             let x = ((along[i] - grab) / reach).abs();
             if x >= 1.0 { 0.0 } else { (1.0 - x * x).powi(2) }
         };
-        let (cam, mesh) = (&self.camera, self.doc.mesh());
+        let (cam, mesh) = (&self.camera, self.session.doc.mesh());
         let mut slots: Vec<Option<usize>> = Vec::new();
         for piece in &b.pieces {
             slots.extend(piece.clone().map(Some));
@@ -9503,7 +9240,7 @@ impl App {
         let grab = along[i];
         let press = self.cursor;
         let pieces = c.curve.pieces.clone();
-        let tube_from = c.tube.map(|t| (c.curve.clone(), self.doc.mesh().tail(t.keep).map(Box::new)));
+        let tube_from = c.tube.map(|t| (c.curve.clone(), self.session.doc.mesh().tail(t.keep).map(Box::new)));
         self.curve.as_mut().unwrap().bend = Some(CurveBend { stroke, pieces, screen, along, grab, reach, press, pending: false, tube_from });
         self.hover = None;
         true
@@ -9543,7 +9280,7 @@ impl App {
             }
             pts.push(None);
         }
-        let mesh = self.doc.mesh_mut();
+        let mesh = self.session.doc.mesh_mut();
         // Record for undo what the curve covers now, then restore its base.
         let chunks: Vec<u32> = c.base.keys().copied().collect();
         b.stroke.snapshot_now(mesh, &chunks);
@@ -9596,10 +9333,10 @@ impl App {
         };
         let level = c.level;
         match (c.tube, b.tube_from) {
-            (Some(tube), Some((_, before))) => self.history.push(UndoStep::Part { keep: tube.keep, part: before }),
+            (Some(tube), Some((_, before))) => self.session.history.push(UndoStep::Part { keep: tube.keep, part: before }),
             _ => self.commit_stroke(b.stroke, level),
         }
-        let edits = self.history.edits();
+        let edits = self.session.history.edits();
         if let Some(c) = self.curve.as_mut() {
             c.edits = edits;
         }
@@ -9659,7 +9396,7 @@ impl App {
         let b = self
             .drawn_parked()
             .iter()
-            .fold(self.doc.mesh().visible_bounds(), |b, &(_, i)| subtool::union(b, self.subtools[i].bounds));
+            .fold(self.session.doc.mesh().visible_bounds(), |b, &(_, i)| subtool::union(b, self.session.subtools[i].bounds));
         // Nothing shown (or no finite box): keep the camera rather than aim it at NaN.
         if b.is_empty() || !(b.min.is_finite() && b.max.is_finite()) {
             return;
@@ -9731,8 +9468,8 @@ impl App {
         if self.busy() {
             return false;
         }
-        let level = self.doc.active();
-        let mesh = self.doc.mesh_mut();
+        let level = self.session.doc.active();
+        let mesh = self.session.doc.mesh_mut();
         let new = mask::apply(mesh, op);
         // Invert and Mask All act on what is shown: vertices of hidden polygons only keep
         // their mask.
@@ -9752,7 +9489,7 @@ impl App {
             return false;
         }
         let old = mask::replace(mesh, new);
-        self.history.push(UndoStep::Mask {
+        self.session.history.push(UndoStep::Mask {
             level,
             data: MaskData::Whole(old),
         });
@@ -9769,7 +9506,7 @@ impl App {
             return None;
         }
         let (ctrl, shift) = (self.modifiers.control_key(), self.modifiers.shift_key());
-        let kind = self.brush.kind;
+        let kind = self.session.brush.kind;
         let shown = match (ctrl, shift) {
             (true, false) => self.workspace.mask_brush,
             (false, true) if !kind.is_mask() && !kind.is_shape() => BrushKind::Smooth,
@@ -9783,7 +9520,7 @@ impl App {
     /// each side, the side the camera is on.
     fn clip_symmetry(&self, g: &surface_tools::Gesture) -> (symmetry::MirrorPlane, f32) {
         let (vp, cam, mesh) = (self.viewport(), &self.camera, self.mesh());
-        let plane = symmetry::MirrorPlane { axis: symmetry::Axis::X, at: self.doc.bounds().center().x };
+        let plane = symmetry::MirrorPlane { axis: symmetry::Axis::X, at: self.session.doc.bounds().center().x };
         let sum: f32 = (0..=64)
             .into_par_iter()
             .filter_map(|k| {
@@ -9837,24 +9574,24 @@ impl App {
             self.mask_op(if surface {if g.alternate{MaskOp::Sharpen}else{MaskOp::Blur}}else{MaskOp::Invert});
             return true;
         }
-        let screen=self.surface_screen();let level=self.doc.active();
+        let screen=self.surface_screen();let level=self.session.doc.active();
         match g.kind {
             BrushKind::ClipLine => {
                 let symmetry=self.workspace.symmetry.then(||self.clip_symmetry(&g));
-                if let Some(before)=surface_tools::clip_line(self.doc.mesh_mut(),screen,&g,symmetry) {
-                    let chunks=self.doc.finish_stroke(level,before);
-                    self.history.push(UndoStep::Stroke {level,chunks});
-                    self.history.name_last(g.kind.name());
-                    self.subtools[self.active_tool].bounds=self.doc.bounds();
+                if let Some(before)=surface_tools::clip_line(self.session.doc.mesh_mut(),screen,&g,symmetry) {
+                    let chunks=self.session.doc.finish_stroke(level,before);
+                    self.session.history.push(UndoStep::Stroke {level,chunks});
+                    self.session.history.name_last(g.kind.name());
+                    self.session.subtools[self.session.active_tool].bounds=self.session.doc.bounds();
                 }
             }
             BrushKind::ClipRect | BrushKind::ClipCircle => {
                 let symmetry = self.sculpt_symmetry();
-                if let Some(before)=surface_tools::clip_shape(self.doc.mesh_mut(),screen,&g,symmetry) {
-                    let chunks=self.doc.finish_stroke(level,before);
-                    self.history.push(UndoStep::Stroke {level,chunks});
-                    self.history.name_last(g.kind.name());
-                    self.subtools[self.active_tool].bounds=self.doc.bounds();
+                if let Some(before)=surface_tools::clip_shape(self.session.doc.mesh_mut(),screen,&g,symmetry) {
+                    let chunks=self.session.doc.finish_stroke(level,before);
+                    self.session.history.push(UndoStep::Stroke {level,chunks});
+                    self.session.history.name_last(g.kind.name());
+                    self.session.subtools[self.session.active_tool].bounds=self.session.doc.bounds();
                 }
             }
             BrushKind::SelectRect | BrushKind::SelectLasso => {
@@ -9866,7 +9603,7 @@ impl App {
                         None => self.show_all(),
                     }
                 } else {
-                    let inside=surface_tools::tris_in_gesture(self.doc.mesh(),screen,&g);
+                    let inside=surface_tools::tris_in_gesture(self.session.doc.mesh(),screen,&g);
                     self.select_tris(inside,g.alternate,g.kind.name());
                 }
             }
@@ -9878,16 +9615,16 @@ impl App {
                         BrushKind::SliceCurve=>cut::LineCut::Slice,
                         _=>cut::LineCut::Knife,
                     };
-                    if let Some(d)=surface_tools::line_distance(self.doc.mesh(),screen,&g,side) {
+                    if let Some(d)=surface_tools::line_distance(self.session.doc.mesh(),screen,&g,side) {
                         self.topology_op(g.kind.name(),|m|cut::line_cut(m,&d,what));
                     }
                 }
             }
             BrushKind::TrimRect | BrushKind::TrimCircle | BrushKind::TrimLasso => self.trim_shape(&g),
             _ => {
-                if let Some(new)=surface_tools::mask_shape(self.doc.mesh(),screen,&g,self.workspace.settings_of(&self.brush,g.kind).strength,self.sculpt_symmetry()) {
-                    let old=mask::replace(self.doc.mesh_mut(),new);
-                    self.history.push(UndoStep::Mask {level,data:MaskData::Whole(old)});
+                if let Some(new)=surface_tools::mask_shape(self.session.doc.mesh(),screen,&g,self.workspace.settings_of(&self.session.brush,g.kind).strength,self.sculpt_symmetry()) {
+                    let old=mask::replace(self.session.doc.mesh_mut(),new);
+                    self.session.history.push(UndoStep::Mask {level,data:MaskData::Whole(old)});
                 }
             }
         }
@@ -9908,7 +9645,7 @@ impl App {
             alt: self.modifiers.alt_key(),
             moved: false,
             kind: self.workspace.mask_brush,
-            direct: self.brush.kind.is_mask() && !self.modifiers.control_key(),
+            direct: self.session.brush.kind.is_mask() && !self.modifiers.control_key(),
             normal: surface.map_or(Vec3::Z,|h|h.normal),
         });
         self.hover = None;
@@ -9921,9 +9658,9 @@ impl App {
         let Some(hit) = self.mesh().raycast(o, d) else {
             return;
         };
-        let brush = self.at_pressure(self.workspace.brush_for(&self.brush, self.workspace.mask_brush));
+        let brush = self.at_pressure(self.workspace.brush_for(&self.session.brush, self.workspace.mask_brush));
         if let Some(stroke) = self.mask_stroke.as_mut() {
-            stroke.dab_normal(self.doc.mesh_mut(), &brush, hit.point, hit.normal);
+            stroke.dab_normal(self.session.doc.mesh_mut(), &brush, hit.point, hit.normal);
         }
         self.hover = Some(hit.point);
         self.stroke_ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -9953,8 +9690,8 @@ impl App {
         self.mask_press = None;
         let mut stroke = mask::MaskStroke::begin(press.alt, self.sculpt_symmetry())
             .with_brush(press.kind,self.workspace.assets.clone());
-        let brush = self.at_pressure(self.workspace.brush_for(&self.brush, press.kind));
-        stroke.dab_normal(self.doc.mesh_mut(), &brush, hit, press.normal);
+        let brush = self.at_pressure(self.workspace.brush_for(&self.session.brush, press.kind));
+        stroke.dab_normal(self.session.doc.mesh_mut(), &brush, hit, press.normal);
         self.mask_stroke = Some(stroke);
         self.mask_dab();
     }
@@ -9962,8 +9699,8 @@ impl App {
     fn end_mask(&mut self) {
         if let Some(stroke) = self.mask_stroke.take() {
             if let Some(chunks) = stroke.end() {
-                self.history.push(UndoStep::Mask {
-                    level: self.doc.active(),
+                self.session.history.push(UndoStep::Mask {
+                    level: self.session.doc.active(),
                     data: MaskData::Chunks(chunks),
                 });
             }
@@ -9975,12 +9712,12 @@ impl App {
             if let Some(hit)=press.hit {
                 let mut stroke=mask::MaskStroke::begin(press.alt,self.sculpt_symmetry())
                     .with_brush(press.kind,self.workspace.assets.clone());
-                stroke.dab_normal(self.doc.mesh_mut(),&self.brush,hit,press.normal);
-                if let Some(chunks)=stroke.end() {self.history.push(UndoStep::Mask {level:self.doc.active(),data:MaskData::Chunks(chunks)});}
+                stroke.dab_normal(self.session.doc.mesh_mut(),&self.session.brush,hit,press.normal);
+                if let Some(chunks)=stroke.end() {self.session.history.push(UndoStep::Mask {level:self.session.doc.active(),data:MaskData::Chunks(chunks)});}
             }
             return;
         }
-        if press.hit.is_none() && press.moved && self.subtools[self.active_tool].wedge {
+        if press.hit.is_none() && press.moved && self.session.subtools[self.session.active_tool].wedge {
             // ZBrush: while DynaMesh is on, Ctrl + drag on the background remeshes; the new
             // surface starts without a mask (undo brings back the old one with its mask).
             self.pending_geo = Some(GeoOp::Wedge);
@@ -10042,15 +9779,15 @@ impl App {
         } else if let Some(b) = self.curve.as_mut().and_then(|c| c.bend.as_mut()) {
             // Re-applied once per frame.
             b.pending = true;
-        } else if self.stroke.is_some() {
-            if self.stroke_brush.kind.is_drag() || (self.drag_stamp.is_some() && self.gfx.is_some()) {
-                self.stroke_pending = Some(self.at_pressure(self.stroke_brush));
+        } else if self.session.stroke.is_some() {
+            if self.session.stroke_brush.kind.is_drag() || (self.session.drag_stamp.is_some() && self.gfx.is_some()) {
+                self.session.stroke_pending = Some(self.at_pressure(self.session.stroke_brush));
             } else {
                 self.apply_stroke();
             }
         } else if !over_ui && !self.in_canvas_border() {
             self.update_hover();
-            if self.brush.kind.is_zmodeler() {
+            if self.session.brush.kind.is_zmodeler() {
                 self.update_zmodel_hover();
             }
         } else {
@@ -10095,7 +9832,7 @@ impl App {
         } else if ctrl {
             self.workspace.mask_brush
         } else {
-            self.brush.kind
+            self.session.brush.kind
         };
         // Select Rect on Ctrl + Shift keeps its own press (a click on a polygroup isolates it).
         if free && (ctrl || self.workspace.mode == Mode::Draw)
@@ -10124,8 +9861,8 @@ impl App {
         {
             return;
         }
-        let picked = if self.modifiers.alt_key() && !self.modifiers.control_key() && !border && self.subtools.len() > 1 && free {
-            self.pick_subtool().filter(|&i| i != self.active_tool)
+        let picked = if self.modifiers.alt_key() && !self.modifiers.control_key() && !border && self.session.subtools.len() > 1 && free {
+            self.pick_subtool().filter(|&i| i != self.session.active_tool)
         } else {
             None
         };
@@ -10138,7 +9875,7 @@ impl App {
             // action line; on empty canvas it rotates, with Alt it moves, and releasing Alt
             // turns it into a zoom. The border outside the document frame is always canvas.
             // Ctrl masks (see `begin_mask_press`).
-            if ctrl || (self.workspace.mode == Mode::Draw && self.brush.kind.is_mask()) {
+            if ctrl || (self.workspace.mode == Mode::Draw && self.session.brush.kind.is_mask()) {
                 if !self.modifiers.control_key() && (border || self.mesh().raycast(self.cursor_ray().0,self.cursor_ray().1).is_none()) {
                     self.begin_nav(MouseButton::Left);return;
                 }
@@ -10153,7 +9890,7 @@ impl App {
                 self.spot_drag = Some((self.cursor, sp.place.center));
                 return;
             }
-            if self.doc.zspheres.is_some() {
+            if self.session.doc.zspheres.is_some() {
                 self.begin_zsphere();
                 return;
             }
@@ -10235,23 +9972,23 @@ impl App {
             return;
         }
         let t = Instant::now();
-        let b = self.doc.bounds();
+        let b = self.session.doc.bounds();
         let center = (b.min + b.max) * 0.5;
         let size = ((b.max - b.min).max_element() * 0.5).max(1e-3);
         let (p, i, g) = self.primitive.build(size);
         let p = p.into_iter().map(|q| q + center).collect();
-        self.doc = Multires::new(SculptMesh::from_raw_paired(p, i, g), self.doc.budget);
-        let tool = &mut self.subtools[self.active_tool];
+        self.session.doc = Multires::new(SculptMesh::from_raw_paired(p, i, g), self.session.doc.budget);
+        let tool = &mut self.session.subtools[self.session.active_tool];
         if let Some(rest) = auto_name_number(&tool.name) {
             tool.name = format!("{} {rest}", self.primitive.kind.short());
         }
         self.build_ms = t.elapsed().as_secs_f32() * 1000.0;
-        self.history.clear();
-        self.stroke = None;
+        self.session.history.clear();
+        self.session.stroke = None;
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
-        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
         self.show_active_level();
         self.status = format!(
             "Built {} vertices in {:.0} ms",
@@ -10317,7 +10054,7 @@ impl App {
             KeyCode::KeyA if ctrl && shift => self.pending_mask = Some(MaskOp::Clear),
             KeyCode::KeyA if ctrl => self.pending_mask = Some(MaskOp::All),
             // ZBrush: A previews a ZSphere's skin.
-            KeyCode::KeyA if !shift && !self.modifiers.alt_key() && self.doc.zspheres.is_some() => self.zs_preview = !self.zs_preview,
+            KeyCode::KeyA if !shift && !self.modifiers.alt_key() && self.session.doc.zspheres.is_some() => self.zs_preview = !self.zs_preview,
             KeyCode::KeyH if ctrl => self.workspace.show_mask = !self.workspace.show_mask,
             KeyCode::KeyZ if ctrl && shift => self.pending_redo = true,
             KeyCode::KeyZ if ctrl => self.pending_undo = true,
@@ -10338,30 +10075,30 @@ impl App {
             // ZBrush: Ctrl + D divides, D and Shift + D step through the levels; without
             // levels they turn Dynamic Subdivision on and off.
             KeyCode::KeyD if ctrl => self.pending_divide = true,
-            KeyCode::KeyD if shift && self.doc.count() == 1 => self.subtools[self.active_tool].dynamic = None,
-            KeyCode::KeyD if shift => self.pending_level = Some(self.doc.active().saturating_sub(1)),
-            KeyCode::KeyD if self.doc.count() == 1 => {
-                let tool = &mut self.subtools[self.active_tool];
+            KeyCode::KeyD if shift && self.session.doc.count() == 1 => self.session.subtools[self.session.active_tool].dynamic = None,
+            KeyCode::KeyD if shift => self.pending_level = Some(self.session.doc.active().saturating_sub(1)),
+            KeyCode::KeyD if self.session.doc.count() == 1 => {
+                let tool = &mut self.session.subtools[self.session.active_tool];
                 tool.dynamic.get_or_insert_with(dynamic::Settings::default);
             }
-            KeyCode::KeyD => self.pending_level = Some(self.doc.active() + 1),
-            KeyCode::BracketLeft => self.brush.radius = (self.brush.radius * 0.8).max(0.01),
-            KeyCode::BracketRight => self.brush.radius = (self.brush.radius * 1.25).min(2.0),
+            KeyCode::KeyD => self.pending_level = Some(self.session.doc.active() + 1),
+            KeyCode::BracketLeft => self.session.brush.radius = (self.session.brush.radius * 0.8).max(0.01),
+            KeyCode::BracketRight => self.session.brush.radius = (self.session.brush.radius * 1.25).min(2.0),
             KeyCode::KeyF => self.frame_camera(),
             KeyCode::Home => self.home_camera(),
             KeyCode::F11 => self.toggle_fullscreen(),
             KeyCode::KeyP if shift => self.workspace.grid = !self.workspace.grid,
             KeyCode::KeyP => self.workspace.perspective = !self.workspace.perspective,
             KeyCode::KeyB => self.workspace.open_brush_catalog(self.cursor_pos()),
-            KeyCode::Digit1 => self.workspace.select_brush(&mut self.brush,BrushKind::Draw),
-            KeyCode::Digit2 => self.workspace.select_brush(&mut self.brush,BrushKind::Smooth),
-            KeyCode::Digit3 => self.workspace.select_brush(&mut self.brush,BrushKind::Grab),
-            KeyCode::Digit4 => self.workspace.select_brush(&mut self.brush,BrushKind::Flatten),
-            KeyCode::Digit5 => self.workspace.select_brush(&mut self.brush,BrushKind::Inflate),
-            KeyCode::Digit6 => self.workspace.select_brush(&mut self.brush,BrushKind::DamStandard),
-            KeyCode::Digit7 => self.workspace.select_brush(&mut self.brush,BrushKind::Pinch),
-            KeyCode::Digit8 => self.workspace.select_brush(&mut self.brush,BrushKind::Clay),
-            KeyCode::Digit9 => self.workspace.select_brush(&mut self.brush,BrushKind::ClayBuildup),
+            KeyCode::Digit1 => self.workspace.select_brush(&mut self.session.brush,BrushKind::Draw),
+            KeyCode::Digit2 => self.workspace.select_brush(&mut self.session.brush,BrushKind::Smooth),
+            KeyCode::Digit3 => self.workspace.select_brush(&mut self.session.brush,BrushKind::Grab),
+            KeyCode::Digit4 => self.workspace.select_brush(&mut self.session.brush,BrushKind::Flatten),
+            KeyCode::Digit5 => self.workspace.select_brush(&mut self.session.brush,BrushKind::Inflate),
+            KeyCode::Digit6 => self.workspace.select_brush(&mut self.session.brush,BrushKind::DamStandard),
+            KeyCode::Digit7 => self.workspace.select_brush(&mut self.session.brush,BrushKind::Pinch),
+            KeyCode::Digit8 => self.workspace.select_brush(&mut self.session.brush,BrushKind::Clay),
+            KeyCode::Digit9 => self.workspace.select_brush(&mut self.session.brush,BrushKind::ClayBuildup),
             KeyCode::KeyQ => self.workspace.mode = Mode::Draw,
             KeyCode::KeyW => self.workspace.mode = Mode::Move,
             // ZBrush: Y switches Move / Scale / Rotate between the action line and Gizmo 3D.
@@ -10395,23 +10132,23 @@ impl App {
         // brush ring is drawn there or a stroke is under way; over the interface, the empty
         // canvas and its border it shows, so navigating stays visible.
         // Shape gestures (mask shapes, Clip Line) keep the pointer: it marks their corners.
-        let sculpting = self.stroke.is_some() || self.mask_stroke.is_some() || self.curve_draw.is_some();
-        let ring = self.hover.is_some() && self.workspace.mode == Mode::Draw && !self.in_canvas_border() && self.gesture.is_none() && !self.brush.kind.is_shape() && !self.brush.kind.is_zmodeler();
+        let sculpting = self.session.stroke.is_some() || self.mask_stroke.is_some() || self.curve_draw.is_some();
+        let ring = self.hover.is_some() && self.workspace.mode == Mode::Draw && !self.in_canvas_border() && self.gesture.is_none() && !self.session.brush.kind.is_shape() && !self.session.brush.kind.is_zmodeler();
         if (sculpting || ring) && !ui.ctx().is_pointer_over_egui() && !self.workspace.modal_open() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         }
-        let levels = self.doc.vertex_counts();
+        let levels = self.session.doc.vertex_counts();
         let (vertices, triangles, chunks) = {
             let m = self.mesh();
             (m.vertex_count(), m.triangle_count(), m.chunks.len())
         };
-        let level = self.doc.active();
-        let next_level_vertices = self.doc.next_vertex_count();
-        let levels_bytes = self.doc.bytes();
+        let level = self.session.doc.active();
+        let next_level_vertices = self.session.doc.next_vertex_count();
+        let levels_bytes = self.session.doc.bytes();
         let gpu_level_bytes = self.gfx.as_ref().map_or(0, Gfx::level_bytes);
         let stand_in_bytes = self.gfx.as_ref().map_or(0, Gfx::stand_in_bytes);
         let rows: Vec<SubToolRow> = self
-            .subtools
+            .session.subtools
             .iter()
             .enumerate()
             .map(|(i, t)| match &t.parked {
@@ -10421,10 +10158,10 @@ impl App {
                     folder: t.folder.clone(),
                     transpose_selected: t.transpose_selected,
                     visible: true,
-                    active: i == self.active_tool,
+                    active: i == self.session.active_tool,
                     vertices,
                     level,
-                    top: self.doc.top(),
+                    top: self.session.doc.top(),
                     bytes: levels_bytes,
                     drawn: true,
                     boolean: t.boolean,
@@ -10446,11 +10183,11 @@ impl App {
             })
             .collect();
         let parked_bytes = rows.iter().filter(|r| !r.active).map(|r| r.bytes).sum();
-        let (groups, hidden) = (self.doc.mesh().group_count(), self.doc.mesh().hidden_count());
+        let (groups, hidden) = (self.session.doc.mesh().group_count(), self.session.doc.mesh().hidden_count());
         let wedge_refusal = self.wedge_refusal();
         let area = self.wedge_info().1;
         let wedge_estimate = self.wedge.estimate(area);
-        let wedge_on = self.subtools[self.active_tool].wedge;
+        let wedge_on = self.session.subtools[self.session.active_tool].wedge;
         let tablet = match (&self.tablet, &self.tablet_error) {
             (Some(t), _) => t.describe(),
             (None, Some(e)) => e.clone(),
@@ -10468,11 +10205,11 @@ impl App {
         self.workspace.guides_preview = self.guides_preview();
         self.workspace.crease_preview = self.crease_preview();
         let creases = self.crease_lines().iter().map(|l| l.len().saturating_sub(1)).sum::<usize>();
-        let frozen_levels = self.doc.frozen_levels();
-        self.workspace.guide_count = self.subtools[self.active_tool].guides.len();
+        let frozen_levels = self.session.doc.frozen_levels();
+        self.workspace.guide_count = self.session.subtools[self.session.active_tool].guides.len();
         self.refresh_retopo_controls();
-        self.workspace.dynamic_subdiv = self.subtools[self.active_tool].dynamic;
-        self.workspace.zsphere_round = self.doc.zspheres.as_ref().map(|t| t.spheres[(self.zs_selected as usize).min(t.spheres.len() - 1)].roundness);
+        self.workspace.dynamic_subdiv = self.session.subtools[self.session.active_tool].dynamic;
+        self.workspace.zsphere_round = self.session.doc.zspheres.as_ref().map(|t| t.spheres[(self.zs_selected as usize).min(t.spheres.len() - 1)].roundness);
         let round_before = self.workspace.zsphere_round;
         self.workspace.zsphere_preview = self.zs_preview;
         self.workspace.held_brush = self.held_brush();
@@ -10481,19 +10218,19 @@ impl App {
         let actions = self.workspace.show(
             ui,
             &mut workspace::Model {
-                brush: &mut self.brush,
+                brush: &mut self.session.brush,
                 primitive: &mut self.primitive,
                 status: &self.status,
-                can_undo: self.history.can_undo(),
-                can_redo: self.history.can_redo(),
-                history_bytes: self.history.bytes(),
+                can_undo: self.session.history.can_undo(),
+                can_redo: self.session.history.can_redo(),
+                history_bytes: self.session.history.bytes(),
                 vertices,
                 triangles,
                 chunks,
                 level,
                 levels: &levels,
                 next_level_vertices,
-                vertex_budget: &mut self.doc.budget,
+                vertex_budget: &mut self.session.doc.budget,
                 levels_bytes,
                 gpu_level_bytes,
                 fps: self.fps,
@@ -10513,14 +10250,14 @@ impl App {
                     [Vec3::X, Vec3::Y, Vec3::Z].map(|v| [v.dot(r), v.dot(u), -v.dot(f)])
                 },
                 subtools: &rows,
-                selection_sets: &self.subtools[self.active_tool].sets,
+                selection_sets: &self.session.subtools[self.session.active_tool].sets,
                 parked_bytes,
                 stand_in_bytes,
                 project_path: &mut self.project_path,
-                morph_level: self.morph_targets.get(&self.subtools[self.active_tool].id).map(|(l, _)| *l),
-                layers: self.doc.layers.list.iter().enumerate().map(|(i, l)| (l.name.clone(), l.visible, self.doc.layers.rec.as_ref().is_some_and(|(r, _)| *r == i), l.intensity)).collect(),
-                undo_names: self.history.names().0,
-                redo_names: self.history.names().1.into_iter().cloned().collect(),
+                morph_level: self.session.morph_targets.get(&self.session.subtools[self.session.active_tool].id).map(|(l, _)| *l),
+                layers: self.session.doc.layers.list.iter().enumerate().map(|(i, l)| (l.name.clone(), l.visible, self.session.doc.layers.rec.as_ref().is_some_and(|(r, _)| *r == i), l.intensity)).collect(),
+                undo_names: self.session.history.names().0,
+                redo_names: self.session.history.names().1.into_iter().cloned().collect(),
                 groups,
                 hidden,
                 creases,
@@ -10539,7 +10276,7 @@ impl App {
             },
         );
         // Geometry › Dynamic Subdiv edits the active subtool's settings.
-        self.subtools[self.active_tool].dynamic = self.workspace.dynamic_subdiv;
+        self.session.subtools[self.session.active_tool].dynamic = self.workspace.dynamic_subdiv;
         self.zs_preview = self.workspace.zsphere_preview;
         let round = self.workspace.zsphere_round.filter(|r| Some(*r) != round_before);
         self.zsphere_roundness(round);
@@ -10554,7 +10291,7 @@ impl App {
             }
         }
         if let Some((id, name)) = actions.rename_subtool
-            && let Some(tool) = self.subtools.iter_mut().find(|tool| tool.id == id)
+            && let Some(tool) = self.session.subtools.iter_mut().find(|tool| tool.id == id)
         {
             tool.name = name;
         }
@@ -10683,8 +10420,8 @@ impl App {
         match actions.morph {
             Some(MorphOp::Store) => self.store_morph_target(),
             Some(MorphOp::Delete) => {
-                let id = self.subtools[self.active_tool].id;
-                if self.morph_targets.remove(&id).is_some() {
+                let id = self.session.subtools[self.session.active_tool].id;
+                if self.session.morph_targets.remove(&id).is_some() {
                     self.workspace.notify("Morph Target deleted");
                 }
             }
@@ -10694,27 +10431,27 @@ impl App {
         if let Some(name) = actions.save_selection_set { self.save_selection_set(name); }
         if let Some((i, channel)) = actions.restore_selection_set { self.restore_selection_set(i, channel); }
         if let Some(i) = actions.delete_selection_set {
-            let sets = &mut self.subtools[self.active_tool].sets;
+            let sets = &mut self.session.subtools[self.session.active_tool].sets;
             if i < sets.len() { sets.remove(i); }
         }
         if let Some((i, name)) = actions.subtool_folder {
-            self.subtools[i].folder = name.trim().chars().take(80).collect();
+            self.session.subtools[i].folder = name.trim().chars().take(80).collect();
         }
         if let Some(i) = actions.transpose_select {
-            self.subtools[i].transpose_selected ^= true;
+            self.session.subtools[i].transpose_selected ^= true;
         }
         if let Some(folder) = actions.transpose_folder {
-            for tool in &mut self.subtools {
+            for tool in &mut self.session.subtools {
                 tool.transpose_selected = tool.visible && tool.folder == folder;
             }
-            if !self.subtools[self.active_tool].transpose_selected
-                && let Some(i) = self.subtools.iter().position(|t| t.transpose_selected)
+            if !self.session.subtools[self.session.active_tool].transpose_selected
+                && let Some(i) = self.session.subtools.iter().position(|t| t.transpose_selected)
             {
                 self.select_subtool(i);
             }
         }
         if actions.transpose_clear {
-            self.subtools.iter_mut().for_each(|tool| tool.transpose_selected = false);
+            self.session.subtools.iter_mut().for_each(|tool| tool.transpose_selected = false);
         }
         if let Some(i) = actions.select_subtool {
             self.pending_subtool = Some(SubToolOp::Select(i));
@@ -10745,7 +10482,7 @@ impl App {
             self.pending_vis = Some(VisOp::GroupVisible);
         }
         if let Some(op) = actions.boolean_op {
-            self.subtools[self.active_tool].boolean = op;
+            self.session.subtools[self.session.active_tool].boolean = op;
         }
         if actions.make_boolean {
             self.start_make_boolean();
@@ -10975,7 +10712,7 @@ impl App {
             let vp = self.viewport();
             let c = self.canvas_origin() + vp * 0.5;
             if left == TOTAL {
-                self.brush = Brush {
+                self.session.brush = Brush {
                     kind: BrushKind::Grab,
                     radius: 1.2,
                     strength: 0.5, ..Brush::default() };
@@ -10996,7 +10733,7 @@ impl App {
                 let a = (TOTAL - left) as f32 * 0.1;
                 self.cursor =
                     c + Vec2::new(0.3 + 0.15 * a.cos(), -0.3 + 0.15 * a.sin()) * vp.y * 0.33;
-                self.stroke_pending = Some(self.stroke_brush);
+                self.session.stroke_pending = Some(self.session.stroke_brush);
             }
             self.stress = if left == 0 {
                 None
@@ -11004,7 +10741,7 @@ impl App {
                 Some((left - 1, frame_acc + dt * 1000.0, dab_acc + self.stroke_ms))
             };
         }
-        if self.stroke_pending.is_some() {
+        if self.session.stroke_pending.is_some() {
             self.apply_stroke();
         }
         if self.curve.as_ref().is_some_and(|c| c.bend.as_ref().is_some_and(|b| b.pending)) {
@@ -11201,7 +10938,7 @@ impl App {
                 log::info!(
                     "frames: avg {:.2} ms over {TOTAL} frames at level {} ({} vertices), last upload {:.2} ms, submit {:.2} ms{culled}",
                     acc / TOTAL as f32,
-                    self.doc.active(),
+                    self.session.doc.active(),
                     fmt_count(self.mesh().vertex_count()),
                     self.upload_ms,
                     self.render_ms
@@ -11221,9 +10958,9 @@ impl App {
         let show_brush = self.hover.is_some()
             && !ctx.is_pointer_over_egui()
             && self.workspace.mode == Mode::Draw
-            && !self.brush.kind.is_zmodeler();
-        let radius = if self.stroke.is_some() {
-            self.stroke_brush.radius
+            && !self.session.brush.kind.is_zmodeler();
+        let radius = if self.session.stroke.is_some() {
+            self.session.stroke_brush.radius
         } else {
             self.effective_brush().radius
         };
@@ -11238,7 +10975,7 @@ impl App {
         self.update_dynamic();
         self.update_fibers();
         let settings = self.sculpt_symmetry();
-        let sym_center = self.stroke.as_ref().map_or(settings.center, |s| s.symmetry_images().center());
+        let sym_center = self.session.stroke.as_ref().map_or(settings.center, |s| s.symmetry_images().center());
         let floor = if self.workspace.grid { self.floor_y(&preview) } else { 0.0 };
         let uniforms = Uniforms {
             view_proj: self.camera.view_proj().to_cols_array_2d(),
@@ -11262,7 +10999,7 @@ impl App {
                 if self.workspace.grid { 1.0 } else { 0.0 },
                 if settings.is_on() { 1.0 } else { 0.0 },
                 if self.workspace.show_mask { 1.0 } else { 0.0 },
-                if self.doc.mesh().mask.is_empty() { 0.0 } else { 1.0 },
+                if self.session.doc.mesh().mask.is_empty() { 0.0 } else { 1.0 },
             ],
             xf_center: preview.center.extend(if preview.is_identity() { 0.0 } else { 1.0 }).to_array(),
             xf_rotation: preview_axis.extend(preview_angle).to_array(),
@@ -11302,7 +11039,7 @@ impl App {
             .into_iter()
             .map(|(key, i)| {
                 let slot = slots.iter().find(|s| s.0 == i).map_or(1, |s| 1 + s.1 as u32);
-                let preview = self.subtools[i].transpose_selected
+                let preview = self.session.subtools[i].transpose_selected
                     && matches!(self.transpose, Some(TransposeDrag::Gizmo { alone: false, .. }));
                 (key, slot | ((preview as u32) << 31))
             })
@@ -11315,7 +11052,7 @@ impl App {
         }
         gfx.set_reference(self.workspace.reference.as_ref().filter(|r| r.shown).map(|r| (&*r.picture, r.corners(), r.opacity)));
         let t = Instant::now();
-        gfx.upload_dirty(self.doc.mesh_mut(), self.workspace.polyframe);
+        gfx.upload_dirty(self.session.doc.mesh_mut(), self.workspace.polyframe);
         self.upload_ms = t.elapsed().as_secs_f32() * 1000.0;
         let t = Instant::now();
         gfx.render(&uniforms, &parked, self.workspace.polyframe, &jobs, full.textures_delta, full.pixels_per_point);
@@ -11417,7 +11154,7 @@ impl ApplicationHandler for App {
             self.append_primitive();
             log::info!("{}", self.status);
         }
-        if self.subtools.len() > 1 {
+        if self.session.subtools.len() > 1 {
             self.frame_camera();
         }
         if let Some(k) = self.camera_distance {
@@ -11440,7 +11177,7 @@ impl ApplicationHandler for App {
         if matches!(
             event,
             WindowEvent::MouseInput { .. } | WindowEvent::KeyboardInput { .. } | WindowEvent::MouseWheel { .. }
-        ) || (matches!(event, WindowEvent::CursorMoved { .. }) && self.stroke.is_some())
+        ) || (matches!(event, WindowEvent::CursorMoved { .. }) && self.session.stroke.is_some())
         {
             self.last_input = Instant::now();
         }
@@ -11512,7 +11249,7 @@ impl ApplicationHandler for App {
                         if pressed {
                             if self.workspace.quick_menu.is_some() {
                                 // Closes the menu (handled by the workspace), nothing else.
-                            } else if !over_ui && self.stroke.is_none() && self.nav.is_none() {
+                            } else if !over_ui && self.session.stroke.is_none() && self.nav.is_none() {
                                 self.begin_nav(button);
                             }
                         } else {
@@ -11536,7 +11273,7 @@ impl ApplicationHandler for App {
                         MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                     };
                     if self.modifiers.control_key() {
-                        self.brush.radius = (self.brush.radius * (1.0 + y * 0.1)).clamp(0.01, 2.0);
+                        self.session.brush.radius = (self.session.brush.radius * (1.0 + y * 0.1)).clamp(0.01, 2.0);
                     } else {
                         // Zoom towards the point under the cursor so it stays put.
                         let ray = self.cursor_ray();
@@ -11564,7 +11301,7 @@ impl ApplicationHandler for App {
                         ElementState::Pressed if !event.repeat && !typing => {
                             // ZBrush: with ZModeler, Space over a target shows its actions.
                             let fits = |h: &zmodeler::Hover| self.zmodel.as_ref().is_some_and(|z| h.fits(&z.poly));
-                            match self.zm_hover.filter(|h| self.brush.kind.is_zmodeler() && fits(h)) {
+                            match self.zm_hover.filter(|h| self.session.brush.kind.is_zmodeler() && fits(h)) {
                                 Some(hover) => self.workspace.open_zm_menu(self.cursor_pos(), hover),
                                 None => self.workspace.open_quick_menu(self.cursor_pos(), true),
                             }
@@ -11617,6 +11354,7 @@ fn auto_name_number(name: &str) -> Option<&str> {
 }
 
 use klay_core::fmt_count;
+use klay_core::session::{self, Session};
 
 fn arc(a0: f32, a1: f32, radius: f32, n: usize) -> Vec<Vec2> {
     (0..n)
@@ -11651,9 +11389,9 @@ fn bench(settings: primitive::Settings, divide: u32, budget: usize) {
         bench_multires(&mut app, divide);
     }
     bench_groups(&mut app);
-    bench_wedge(app.doc.level_mesh(0), "level 0");
-    if app.doc.top() > 0 {
-        bench_wedge(app.doc.level_mesh(app.doc.top()), "the top level");
+    bench_wedge(app.session.doc.level_mesh(0), "level 0");
+    if app.session.doc.top() > 0 {
+        bench_wedge(app.session.doc.level_mesh(app.session.doc.top()), "the top level");
     }
     bench_subtool(&mut app);
     let t = Instant::now();
@@ -11688,7 +11426,7 @@ fn bench(settings: primitive::Settings, divide: u32, budget: usize) {
         let t = Instant::now();
         for k in 0..n {
             let delta = Vec3::new(0.001 * k as f32, 0.0, 0.0);
-            app.doc
+            app.session.doc
                 .mesh_mut()
                 .scatter_positions_with(&sel, |i, _| orig[i] + delta * w[i]);
         }
@@ -11698,7 +11436,7 @@ fn bench(settings: primitive::Settings, divide: u32, budget: usize) {
         );
         let t = Instant::now();
         for _ in 0..n {
-            app.doc.mesh_mut().finish_edit(&chunks);
+            app.session.doc.mesh_mut().finish_edit(&chunks);
         }
         println!(
             "finish_edit ({} chunks): {:.2} ms",
@@ -11715,15 +11453,15 @@ fn bench(settings: primitive::Settings, divide: u32, budget: usize) {
     );
     let t = Instant::now();
     for _ in 0..3 {
-        app.history.undo(&mut app.doc);
+        app.session.history.undo(&mut app.session.doc);
     }
     for _ in 0..3 {
-        app.history.redo(&mut app.doc);
+        app.session.history.redo(&mut app.session.doc);
     }
     println!(
         "3 undo + 3 redo: {:.1} ms, history {:.1} MB",
         t.elapsed().as_secs_f32() * 1000.0,
-        app.history.bytes() as f32 / 1e6
+        app.session.history.bytes() as f32 / 1e6
     );
 }
 
@@ -11731,40 +11469,40 @@ fn bench(settings: primitive::Settings, divide: u32, budget: usize) {
 /// and the cost of stepping back up through the levels it made stale.
 fn bench_multires(app: &mut App, times: u32) {
     for _ in 0..times {
-        if !app.doc.can_divide() {
+        if !app.session.doc.can_divide() {
             println!(
                 "divide: next level ({} vertices) is over the budget of {}",
-                fmt_count(app.doc.next_vertex_count()),
-                fmt_count(app.doc.budget)
+                fmt_count(app.session.doc.next_vertex_count()),
+                fmt_count(app.session.doc.budget)
             );
             break;
         }
         let t = Instant::now();
-        app.doc.divide();
-        app.history.push(UndoStep::Divide(None));
+        app.session.doc.divide();
+        app.session.history.push(UndoStep::Divide(None));
         println!(
             "divide to level {}: {} vertices, {} chunks in {:.0} ms",
-            app.doc.active(),
+            app.session.doc.active(),
             fmt_count(app.mesh().vertex_count()),
             app.mesh().chunks.len(),
             t.elapsed().as_secs_f32() * 1000.0
         );
     }
-    let top = app.doc.top();
+    let top = app.session.doc.top();
     if top == 0 {
         return;
     }
     println!(
         "levels: {} MB for {} levels",
-        app.doc.bytes() / 1_000_000,
-        app.doc.count()
+        app.session.doc.bytes() / 1_000_000,
+        app.session.doc.count()
     );
     // Draw at the base with every level above it present.
-    app.doc.set_active(0);
+    app.session.doc.set_active(0);
     let vp = app.viewport();
     let c = app.canvas_origin() + vp * 0.5;
     let r = vp.y * 0.33;
-    app.brush = Brush {
+    app.session.brush = Brush {
         kind: BrushKind::Draw,
         radius: 0.18,
         strength: 0.8, ..Brush::default() };
@@ -11777,7 +11515,7 @@ fn bench_multires(app: &mut App, times: u32) {
             app.apply_stroke();
         }
     }
-    let (dabs, count) = app.stroke.as_ref().map(|s| (s.dabs, s.last_count)).unwrap_or((0, 0));
+    let (dabs, count) = app.session.stroke.as_ref().map(|s| (s.dabs, s.last_count)).unwrap_or((0, 0));
     let ms = t.elapsed().as_secs_f32() * 1000.0;
     app.end_stroke();
     println!(
@@ -11786,7 +11524,7 @@ fn bench_multires(app: &mut App, times: u32) {
     );
     for level in 1..=top {
         let t = Instant::now();
-        let touched = app.doc.set_active(level);
+        let touched = app.session.doc.set_active(level);
         let ms = t.elapsed().as_secs_f32() * 1000.0;
         println!(
             "step up to level {level}: {touched} of {} chunks re-smoothed in {ms:.1} ms",
@@ -11794,19 +11532,19 @@ fn bench_multires(app: &mut App, times: u32) {
         );
     }
     let t = Instant::now();
-    app.history.undo(&mut app.doc);
+    app.session.history.undo(&mut app.session.doc);
     println!("undo the base stroke from level {top}: {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
     let t = Instant::now();
-    app.history.redo(&mut app.doc);
+    app.session.history.redo(&mut app.session.doc);
     println!("redo it: {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
-    app.brush = Brush::default();
+    app.session.brush = Brush::default();
 }
 
 /// Polygroups and visibility at the shown level through the input handlers: a Ctrl + Shift
 /// rectangle, Ctrl + W, isolate, show all, undo, and what they cost in memory.
 fn bench_groups(app: &mut App) {
-    let level = app.doc.top();
-    app.doc.set_active(level);
+    let level = app.session.doc.top();
+    app.session.doc.set_active(level);
     let centre = app.canvas_origin() + app.viewport() * 0.5;
     let half = Vec2::splat(app.viewport().y * 0.12);
     let cs = ModifiersState::CONTROL | ModifiersState::SHIFT;
@@ -11819,7 +11557,7 @@ fn bench_groups(app: &mut App) {
         fmt_count(kept),
         fmt_count(total),
         t.elapsed().as_secs_f32() * 1000.0,
-        app.doc.count()
+        app.session.doc.count()
     );
     let t = Instant::now();
     let visible = app.mesh().visible_indices().map_or(0, |v| v.len() / 3);
@@ -11857,11 +11595,11 @@ fn bench_groups(app: &mut App) {
         "polygroups + visibility in RAM at this level: {:.0} MB ({:.1} bytes per vertex); history {:.1} MB",
         ram as f64 / 1e6,
         ram as f64 / mesh.vertex_count() as f64,
-        app.history.bytes() as f64 / 1e6
+        app.session.history.bytes() as f64 / 1e6
     );
     let t = Instant::now();
     for _ in 0..4 {
-        app.history.undo(&mut app.doc);
+        app.session.history.undo(&mut app.session.doc);
     }
     println!(
         "4 undos (isolate, show all, group, rectangle) in {:.0} ms, back to {} hidden and {} group",
@@ -11913,19 +11651,19 @@ fn bench_wedge(mesh: &SculptMesh, what: &str) {
 
 /// Parking and re-activating the active subtool: memory before and after, and the times.
 fn bench_subtool(app: &mut App) {
-    let levels = app.doc.vertex_counts();
-    let stack = app.doc.bytes();
+    let levels = app.session.doc.vertex_counts();
+    let stack = app.session.doc.bytes();
     let t = Instant::now();
-    let stand_in = app.doc.stand_in(STAND_IN_VERTICES);
+    let stand_in = app.session.doc.stand_in(STAND_IN_VERTICES);
     let stand_in_ms = t.elapsed().as_secs_f32() * 1000.0;
     let stand_in_gpu = stand_in.positions.len() * 16 + stand_in.indices.len() * 4;
     let t = Instant::now();
-    let doc = std::mem::replace(&mut app.doc, App::placeholder());
+    let doc = std::mem::replace(&mut app.session.doc, App::placeholder());
     let packed = doc.pack();
     let pack_ms = t.elapsed().as_secs_f32() * 1000.0;
     let packed_bytes = packed.bytes();
     let t = Instant::now();
-    app.doc = packed.unpack();
+    app.session.doc = packed.unpack();
     let unpack_ms = t.elapsed().as_secs_f32() * 1000.0;
     println!(
         "subtool: levels {:?}, active stack {} MB in RAM",
@@ -11993,14 +11731,14 @@ fn main() {
     app.vsync = vsync;
     for _ in 0..divide {
         let t = Instant::now();
-        if !app.doc.divide() {
-            log::warn!("--divide: vertex budget reached at level {}", app.doc.top());
+        if !app.session.doc.divide() {
+            log::warn!("--divide: vertex budget reached at level {}", app.session.doc.top());
             break;
         }
-        app.history.push(UndoStep::Divide(None));
+        app.session.history.push(UndoStep::Divide(None));
         log::info!(
             "divided to level {}: {} vertices in {:.0} ms",
-            app.doc.active(),
+            app.session.doc.active(),
             fmt_count(app.mesh().vertex_count()),
             t.elapsed().as_secs_f32() * 1000.0
         );
@@ -12174,7 +11912,7 @@ fn main() {
     // `--guide-ring`: a ZRemesher guide around the model, diagonal across the view, with
     // ZRemesherGuide picked so it shows (for `--zremesh` with `--snapshot-ui`).
     if args.iter().any(|a| a == "--guide-ring") {
-        let mesh = app.doc.mesh();
+        let mesh = app.session.doc.mesh();
         let b = mesh.bounds();
         let (centre, reach) = ((b.min + b.max) * 0.5, (b.max - b.min).length());
         // Across the front of the default view, diagonally.
@@ -12190,8 +11928,8 @@ fn main() {
             })
             .collect();
         let ring = curve::Curve::from_hits(&hits, reach * 0.004);
-        app.subtools[app.active_tool].guides.push(ring);
-        app.workspace.select_brush(&mut app.brush, BrushKind::ZRemesherGuide);
+        app.session.subtools[app.session.active_tool].guides.push(ring);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::ZRemesherGuide);
     }
     // `--retopo-demo N`: the retopology workflow at startup: a sculpt with ridges and
     // bumps, duplicated, the copy ZRemeshed to 2k quads and divided twice, with ProjectAll at
@@ -12203,7 +11941,7 @@ fn main() {
         let p = p.into_iter().map(|q| q.normalize() * shape(q.normalize())).collect();
         app.replace_active_mesh(SculptMesh::from_raw(p, i));
         app.duplicate_subtool();
-        app.select_subtool(app.active_tool + 1);
+        app.select_subtool(app.session.active_tool + 1);
         app.workspace.zremesh.target_k = 2.0;
         app.zremesh_now();
         if n > 0 {
@@ -12216,7 +11954,7 @@ fn main() {
             }
         }
         // 2: the sculpt shown instead of the copy, to compare.
-        let source = app.active_tool - 1;
+        let source = app.session.active_tool - 1;
         if n == 2 {
             app.select_subtool(source);
             app.toggle_subtool(source + 1);
@@ -12301,7 +12039,7 @@ fn main() {
     // and F flat steps.
     if let Some(spec) = flag("--dynamic-subdiv") {
         let n: Vec<u8> = spec.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-        app.subtools[app.active_tool].dynamic = Some(dynamic::Settings {
+        app.session.subtools[app.session.active_tool].dynamic = Some(dynamic::Settings {
             smooth: n.first().copied().unwrap_or(2),
             qgrid: n.get(1).copied().unwrap_or(0),
             flat: n.get(2).copied().unwrap_or(0),
@@ -12362,8 +12100,8 @@ mod nav_tests {
     fn about_modal_blocks_editing_and_canvas_shortcuts() {
         let mut app = App::new(4, false, 1000);
         app.workspace.about_open = true;
-        let radius = app.brush.radius;
-        let brush = app.brush.kind;
+        let radius = app.session.brush.radius;
+        let brush = app.session.brush.kind;
         let perspective = app.workspace.perspective;
         let symmetry = app.workspace.symmetry;
         app.modifiers = ModifiersState::CONTROL;
@@ -12381,10 +12119,10 @@ mod nav_tests {
             app.on_key(key);
         }
         app.left_press(false, false);
-        assert!(app.stroke.is_none());
+        assert!(app.session.stroke.is_none());
         assert!(app.nav.is_none());
-        assert_eq!(app.brush.radius, radius);
-        assert_eq!(app.brush.kind, brush);
+        assert_eq!(app.session.brush.radius, radius);
+        assert_eq!(app.session.brush.kind, brush);
         assert_eq!(app.workspace.perspective, perspective);
         assert_eq!(app.workspace.symmetry, symmetry);
         let (yaw, pitch) = (app.camera.yaw, app.camera.pitch);
@@ -12474,7 +12212,7 @@ mod subtool_tests {
         app.workspace.sculptris_detail = 100.0;
         // No mask and a mask of zeros are the same.
         let state = |app: &App| {
-            let m = app.doc.mesh();
+            let m = app.session.doc.mesh();
             let mask = if m.mask.is_empty() { vec![0; m.vertex_count()] } else { m.mask.clone() };
             (m.positions.clone(), m.indices.clone(), mask)
         };
@@ -12496,14 +12234,14 @@ mod subtool_tests {
             app.workspace.sculptris = pick < 0.6;
             let mask = (0.6..0.75).contains(&pick);
             let kind = [BrushKind::Draw, BrushKind::ClayBuildup, BrushKind::Smooth, BrushKind::Inflate][round % 4];
-            app.workspace.select_brush(&mut app.brush, kind);
-            app.brush.radius = 0.04 + rnd() * 0.3;
+            app.workspace.select_brush(&mut app.session.brush, kind);
+            app.session.brush.radius = 0.04 + rnd() * 0.3;
             app.workspace.symmetry = rnd() < 0.3;
             let from = c + Vec2::new(rnd() - 0.5, rnd() - 0.5) * r * 1.2;
             let to = c + Vec2::new(rnd() - 0.5, rnd() - 0.5) * r * 1.2;
             let m = if mask { ModifiersState::CONTROL } else { ModifiersState::empty() };
             app.modifiers = m;
-            let edits = app.history.edits();
+            let edits = app.session.history.edits();
             app.cursor_moved(from, false);
             app.left_press(false, false);
             for k in 1..=8 {
@@ -12512,7 +12250,7 @@ mod subtool_tests {
             app.left_release();
             app.modifiers = ModifiersState::empty();
             // A stroke that missed records nothing.
-            if app.history.edits() != edits {
+            if app.session.history.edits() != edits {
                 states.push(state(&app));
             }
             // Undo goes back 32 steps at most: keep the states it can reach.
@@ -12521,7 +12259,7 @@ mod subtool_tests {
             }
             if rnd() < 0.35 {
                 let back = (1 + (rnd() * 4.0) as usize).min(states.len() - 1);
-                let names: Vec<String> = app.history.names().0.iter().rev().take(back).cloned().collect();
+                let names: Vec<String> = app.session.history.names().0.iter().rev().take(back).cloned().collect();
                 app.history_jump(-(back as i64));
                 let (now, want) = (state(&app), &states[states.len() - 1 - back]);
                 if now != *want {
@@ -12543,7 +12281,7 @@ mod subtool_tests {
                 assert!(state(&app) == states[keep - 1], "round {round}: redo {fwd} gave another mesh");
             }
         }
-        let steps = (states.len() - 1).min(app.history.names().0.len());
+        let steps = (states.len() - 1).min(app.session.history.names().0.len());
         let states = states[states.len() - 1 - steps..].to_vec();
         app.history_jump(-(steps as i64));
         assert!(state(&app) == states[0], "undoing everything gives the start back, vertex for vertex");
@@ -12558,7 +12296,7 @@ mod subtool_tests {
         app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
         let (p, i) = Primitive::Cube.build(2, 1.0);
         app.replace_active_mesh(SculptMesh::from_raw(p, i));
-        app.workspace.select_brush(&mut app.brush, BrushKind::ZModeler);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::ZModeler);
         let drag = |app: &mut App, from: Vec2, to: Vec2| {
             app.cursor_moved(from, false);
             app.left_press(false, false);
@@ -12571,16 +12309,16 @@ mod subtool_tests {
         let c = app.project(Vec3::new(0.5, 0.5, 1.0));
         app.cursor_moved(c, false);
         assert!(matches!(app.zm_hover, Some(zmodeler::Hover::Poly(_))), "{:?}", app.zm_hover);
-        let size0 = app.doc.bounds().max.z;
+        let size0 = app.session.doc.bounds().max.z;
         drag(&mut app, c, c - Vec2::new(0.0, 60.0));
         let pm = &app.zmodel.as_ref().unwrap().poly;
         assert_eq!(pm.faces.len(), 28, "the quad and four walls");
         // The quad left its plane (along its normal: in or out, by the drag's sense).
-        let off = app.doc.mesh().positions.iter().map(|p| (p.z - size0).abs()).filter(|d| *d < 0.9).fold(0.0f32, f32::max);
+        let off = app.session.doc.mesh().positions.iter().map(|p| (p.z - size0).abs()).filter(|d| *d < 0.9).fold(0.0f32, f32::max);
         assert!(off > 0.05, "moved off the front by {off}");
-        assert!(app.history.names().0.last().unwrap().starts_with("ZModeler QMesh"));
+        assert!(app.session.history.names().0.last().unwrap().starts_with("ZModeler QMesh"));
         app.history_jump(-1);
-        assert_eq!(app.doc.mesh().triangle_count(), 48);
+        assert_eq!(app.session.doc.mesh().triangle_count(), 48);
         // Insert on the edge from (0, 0, 1) to (1, 0, 1): a loop round the cube.
         let e = app.project(Vec3::new(0.5, 0.0, 1.0));
         app.cursor_moved(e, false);
@@ -12589,7 +12327,7 @@ mod subtool_tests {
         assert_eq!(app.zmodel.as_ref().unwrap().poly.faces.len(), 32);
         assert!(app.zmodel.as_ref().unwrap().poly.faces.iter().all(|f| f.len() == 4));
         // The pairing is kept: the triangle mesh pairs back into the same 32 quads.
-        let (again, _) = zmodeler::PolyMesh::from_mesh(app.doc.mesh());
+        let (again, _) = zmodeler::PolyMesh::from_mesh(app.session.doc.mesh());
         assert_eq!(again.faces.len(), 32);
         app.history_jump(-1);
         // X symmetry: QMesh on one quad pulls its mirror image out too.
@@ -12599,7 +12337,7 @@ mod subtool_tests {
         drag(&mut app, c, c - Vec2::new(0.0, 60.0));
         // The two quads share an edge, so they go out as one block: six walls.
         assert_eq!(app.zmodel.as_ref().unwrap().poly.faces.len(), 30, "both quads and their walls");
-        let b = app.doc.bounds();
+        let b = app.session.doc.bounds();
         assert!((b.max.x + b.min.x).abs() < 1e-4, "still symmetric: {:?}", b);
         app.history_jump(-1);
         // Spin, then Bridge two polygons with two clicks.
@@ -12608,7 +12346,7 @@ mod subtool_tests {
         let e = app.project(Vec3::new(0.5, 0.0, 1.0));
         app.cursor_moved(e, false);
         drag(&mut app, e, e);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("ZModeler Spin Edge"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("ZModeler Spin Edge"));
         app.history_jump(-1);
         app.workspace.zm_poly = zmodeler::PolyAction::Bridge;
         // Turn so the +X side shows too, then bridge a front quad to a side quad (no
@@ -12641,12 +12379,12 @@ mod subtool_tests {
         app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
         let (p, i) = Primitive::Sphere.build(183, 1.0);
         app.replace_active_mesh(SculptMesh::from_raw_paired(p, i, Vec::new()));
-        app.workspace.select_brush(&mut app.brush, BrushKind::ZModeler);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::ZModeler);
         // Straight at the front, close enough that a polygon is some 50 pixels wide.
         app.camera.yaw = 0.0;
         app.camera.pitch = 0.0;
         app.camera.distance = 1.3;
-        let polys = zmodeler::PolyMesh::from_mesh(app.doc.mesh()).0.faces.len();
+        let polys = zmodeler::PolyMesh::from_mesh(app.session.doc.mesh()).0.faces.len();
         let mut report = String::new();
         let mut timed_drag = |app: &mut App, what: &str, from: Vec2, to: Vec2| -> Vec<f32> {
             app.cursor_moved(from, false);
@@ -12691,7 +12429,7 @@ mod subtool_tests {
         app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
         let (p, i) = Primitive::Cube.build(2, 1.0);
         app.replace_active_mesh(SculptMesh::from_raw(p, i));
-        app.workspace.select_brush(&mut app.brush, BrushKind::ZModeler);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::ZModeler);
         let drag = |app: &mut App, from: Vec2, to: Vec2, steps: usize| {
             app.cursor_moved(from, false);
             app.left_press(false, false);
@@ -12701,7 +12439,7 @@ mod subtool_tests {
             app.left_release();
         };
         let sorted = |app: &App| {
-            let mut p: Vec<[i32; 3]> = app.doc.mesh().positions.iter().map(|p| [(p.x * 1e4) as i32, (p.y * 1e4) as i32, (p.z * 1e4) as i32]).collect();
+            let mut p: Vec<[i32; 3]> = app.session.doc.mesh().positions.iter().map(|p| [(p.x * 1e4) as i32, (p.y * 1e4) as i32, (p.z * 1e4) as i32]).collect();
             p.sort_unstable();
             p
         };
@@ -12712,13 +12450,13 @@ mod subtool_tests {
         app.cursor_moved(c, false);
         app.left_press(false, false);
         app.cursor_moved(c - Vec2::new(0.0, 12.0), false);
-        let g1 = app.doc.generation;
-        assert_eq!(app.doc.mesh().triangle_count(), 48 + 8, "built on the first step");
+        let g1 = app.session.doc.generation;
+        assert_eq!(app.session.doc.mesh().triangle_count(), 48 + 8, "built on the first step");
         for k in 2..=5 {
             app.cursor_moved(c - Vec2::new(0.0, 12.0 * k as f32), false);
         }
-        assert_eq!(app.doc.generation, g1, "no rebuild after the first step");
-        assert!(app.doc.mesh().chunks.iter().any(|ch| ch.dirty_pos), "the moved chunks are marked for upload");
+        assert_eq!(app.session.doc.generation, g1, "no rebuild after the first step");
+        assert!(app.session.doc.mesh().chunks.iter().any(|ch| ch.dirty_pos), "the moved chunks are marked for upload");
         app.left_release();
         let five = sorted(&app);
         assert_eq!(app.zmodel.as_ref().unwrap().poly.faces.len(), 28);
@@ -12730,19 +12468,19 @@ mod subtool_tests {
         app.history_jump(-1);
         // A Move drag changes no topology at all while it runs.
         app.workspace.zm_poly = PolyAction::Move;
-        let before = app.doc.mesh().positions.clone();
-        let g0 = app.doc.generation;
+        let before = app.session.doc.mesh().positions.clone();
+        let g0 = app.session.doc.generation;
         app.cursor_moved(c, false);
         app.left_press(false, false);
         for k in 1..=5 {
             app.cursor_moved(c + Vec2::new(10.0 * k as f32, 0.0), false);
         }
-        assert_eq!(app.doc.generation, g0);
+        assert_eq!(app.session.doc.generation, g0);
         app.left_release();
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("ZModeler Move A Single Poly"));
-        assert!(app.doc.mesh().positions.iter().zip(&before).any(|(a, b)| a.distance(*b) > 0.01));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("ZModeler Move A Single Poly"));
+        assert!(app.session.doc.mesh().positions.iter().zip(&before).any(|(a, b)| a.distance(*b) > 0.01));
         app.history_jump(-1);
-        assert!(app.doc.mesh().positions.iter().zip(&before).all(|(a, b)| a.distance(*b) < 1e-6));
+        assert!(app.session.doc.mesh().positions.iter().zip(&before).all(|(a, b)| a.distance(*b) < 1e-6));
         // Spin Edges: the front quad's corners each take the next one's place.
         app.workspace.zm_poly = PolyAction::Spin;
         app.cursor_moved(c, false);
@@ -12750,7 +12488,7 @@ mod subtool_tests {
         let pm = &app.zmodel.as_ref().unwrap().poly;
         let (fv, pos0) = (pm.faces[f as usize].clone(), pm.pos.clone());
         drag(&mut app, c, c, 1);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("ZModeler Spin Edges A Single Poly"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("ZModeler Spin Edges A Single Poly"));
         let pm = &app.zmodel.as_ref().unwrap().poly;
         assert!((0..4).all(|k| pm.pos[fv[k] as usize].distance(pos0[fv[(k + 1) % 4] as usize]) < 1e-6));
         app.history_jump(-1);
@@ -12762,7 +12500,7 @@ mod subtool_tests {
             app.cursor_moved(c, false);
             drag(&mut app, c, c, 1);
             let pm = &app.zmodel.as_ref().unwrap().poly;
-            assert_eq!((pm.faces.len(), app.doc.mesh().vertex_count()), (faces, points), "{}", action.name());
+            assert_eq!((pm.faces.len(), app.session.doc.mesh().vertex_count()), (faces, points), "{}", action.name());
             if action == PolyAction::InsertPoint {
                 assert!(pm.pos[26].distance(Vec3::new(0.5, 0.5, 1.0)) < 1e-3, "{:?}", pm.pos[26]);
             }
@@ -12783,30 +12521,30 @@ mod subtool_tests {
             pm.faces.iter().filter(|f| f.len() == 5).count(),
             pm.pos.len(),
             pm.pos.get(26),
-            app.history.names().0.last()
+            app.session.history.names().0.last()
         );
         app.history_jump(-1);
         app.workspace.zm_edge = EdgeAction::Unweld;
         app.cursor_moved(e, false);
         drag(&mut app, e, e, 1);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("ZModeler Unweld EdgeLoop"));
-        assert_eq!(app.doc.mesh().vertex_count(), 34);
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("ZModeler Unweld EdgeLoop"));
+        assert_eq!(app.session.doc.mesh().vertex_count(), 34);
         app.history_jump(-1);
         // Transpose: a click puts the gizmo on the polygon (no undo step); dragging its X
         // arrow moves the polygon's points along the gizmo's X, and the gizmo follows.
         app.workspace.zm_poly = PolyAction::Transpose;
-        let steps = app.history.names().0.len();
+        let steps = app.session.history.names().0.len();
         app.cursor_moved(c, false);
         drag(&mut app, c, c, 1);
-        assert_eq!(app.history.names().0.len(), steps);
+        assert_eq!(app.session.history.names().0.len(), steps);
         let place = app.zm_aim.as_ref().expect("aimed").place;
         assert!(place.centre.distance(Vec3::new(0.5, 0.5, 1.0)) < 1e-4 && place.axis(1).dot(Vec3::Z) > 0.99);
         let centre = app.project(place.centre);
         let tip = gizmo::arrow_tip(&app.view(), &place, 0) + app.canvas_origin();
-        let before = app.doc.mesh().positions.clone();
+        let before = app.session.doc.mesh().positions.clone();
         let before_poly = app.zmodel.as_ref().unwrap().poly.pos.clone();
         drag(&mut app, tip, tip + (tip - centre) * 0.5, 4);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("ZModeler Transpose A Single Poly"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("ZModeler Transpose A Single Poly"));
         // The polygon view keeps its point ids through the release's rebuild (the mesh
         // reorders its vertices by chunk).
         let moved: Vec<Vec3> = app.zmodel.as_ref().unwrap().poly.pos.iter().zip(&before_poly).map(|(a, b)| *a - *b).filter(|d| d.length() > 1e-5).collect();
@@ -12816,7 +12554,7 @@ mod subtool_tests {
         assert!((after.centre - place.centre - moved[0]).length() < 1e-4);
         app.history_jump(-1);
         assert!(app.zmodel_aim().is_none(), "undo takes the gizmo off");
-        assert!(app.doc.mesh().positions.iter().zip(&before).all(|(a, b)| a.distance(*b) < 1e-6));
+        assert!(app.session.doc.mesh().positions.iter().zip(&before).all(|(a, b)| a.distance(*b) < 1e-6));
     }
 
     #[test]
@@ -12826,7 +12564,7 @@ mod subtool_tests {
         app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
         let (p, i) = Primitive::Cube.build(2, 1.0);
         app.replace_active_mesh(SculptMesh::from_raw(p, i));
-        app.workspace.select_brush(&mut app.brush, BrushKind::ZModeler);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::ZModeler);
         let drag = |app: &mut App, from: Vec2, to: Vec2| {
             app.cursor_moved(from, false);
             app.left_press(false, false);
@@ -12835,14 +12573,14 @@ mod subtool_tests {
             }
             app.left_release();
         };
-        let masked = |app: &App| app.doc.mesh().mask.iter().filter(|&&m| m == 255).count();
+        let masked = |app: &App| app.session.doc.mesh().mask.iter().filter(|&&m| m == 255).count();
         // Mask the front quad at (0.5, 0.5, 1): its four points.
         app.workspace.zm_poly = zmodeler::PolyAction::Mask;
         let c = app.project(Vec3::new(0.5, 0.5, 1.0));
         app.cursor_moved(c, false);
         drag(&mut app, c, c);
         assert_eq!(masked(&app), 4);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("ZModeler Mask A Single Poly"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("ZModeler Mask A Single Poly"));
         // Crease the edge from (0, 0, 1) to (1, 0, 1); the mask stays.
         app.workspace.zm_edge = zmodeler::EdgeAction::Crease;
         app.workspace.zm_edge_loop = false;
@@ -12850,13 +12588,13 @@ mod subtool_tests {
         app.cursor_moved(e, false);
         assert!(matches!(app.zm_hover, Some(zmodeler::Hover::Edge(..))), "{:?}", app.zm_hover);
         drag(&mut app, e, e);
-        assert_eq!(app.doc.mesh().crease_edges().len(), 1);
+        assert_eq!(app.session.doc.mesh().crease_edges().len(), 1);
         assert_eq!(masked(&app), 4, "the mask survives the crease");
         // Clicking again uncreases; undo brings the crease back.
         drag(&mut app, e, e);
-        assert!(app.doc.mesh().crease_edges().is_empty());
+        assert!(app.session.doc.mesh().crease_edges().is_empty());
         app.history_jump(-1);
-        assert_eq!(app.doc.mesh().crease_edges().len(), 1);
+        assert_eq!(app.session.doc.mesh().crease_edges().len(), 1);
         // Stitch the corner (1, 1, 1) onto (0, 1, 1): a point fewer, the crease kept.
         app.workspace.zm_point = zmodeler::PointAction::Stitch;
         let (p1, p2) = (app.project(Vec3::new(0.0, 1.0, 1.0)), app.project(Vec3::new(1.0, 1.0, 1.0)));
@@ -12867,22 +12605,22 @@ mod subtool_tests {
         app.cursor_moved(p2, false);
         drag(&mut app, p2, p2);
         assert!(app.zm_bridge.is_none());
-        assert_eq!(app.doc.mesh().vertex_count(), 25);
+        assert_eq!(app.session.doc.mesh().vertex_count(), 25);
         assert_eq!(app.zmodel.as_ref().unwrap().poly.faces.iter().filter(|f| f.len() == 3).count(), 2, "the two quads on the welded edge are triangles");
-        assert_eq!(app.doc.mesh().crease_edges().len(), 1);
-        assert!(app.history.names().0.last().unwrap().starts_with("ZModeler Stitch"));
+        assert_eq!(app.session.doc.mesh().crease_edges().len(), 1);
+        assert!(app.session.history.names().0.last().unwrap().starts_with("ZModeler Stitch"));
         // Slide the point (0, 0, 1) halfway along its edge towards (1, 0, 1).
         app.workspace.zm_point = zmodeler::PointAction::Slide;
         let (q0, q1) = (app.project(Vec3::new(0.0, 0.0, 1.0)), app.project(Vec3::new(1.0, 0.0, 1.0)));
         app.cursor_moved(q0, false);
         drag(&mut app, q0, q0 + (q1 - q0) * 0.5);
-        let slid = app.doc.mesh().positions.iter().filter(|p| (p.z - 1.0).abs() < 1e-3 && p.y.abs() < 1e-3 && p.x > 0.2 && p.x < 0.8).count();
+        let slid = app.session.doc.mesh().positions.iter().filter(|p| (p.z - 1.0).abs() < 1e-3 && p.y.abs() < 1e-3 && p.x > 0.2 && p.x < 0.8).count();
         assert_eq!(slid, 1, "the point slid along the edge");
         // Close Hole: delete the front polygon (a triangle since the stitch: click inside
         // it), then click one of the hole's edges.
         app.history_jump(-1);
         app.workspace.zm_poly = zmodeler::PolyAction::Delete;
-        let tris = app.doc.mesh().triangle_count();
+        let tris = app.session.doc.mesh().triangle_count();
         let inside = app.project(Vec3::new(0.3, 0.3, 1.0));
         app.cursor_moved(inside, false);
         assert!(matches!(app.zm_hover, Some(zmodeler::Hover::Poly(_))), "{:?}", app.zm_hover);
@@ -12897,55 +12635,55 @@ mod subtool_tests {
         assert!(matches!(app.zm_hover, Some(zmodeler::Hover::Edge(..))), "{:?}", app.zm_hover);
         drag(&mut app, e2, e2);
         assert_eq!(app.zmodel.as_ref().unwrap().poly.faces.len(), faces + 1);
-        assert_eq!(app.doc.mesh().triangle_count(), tris, "the hole is filled again");
+        assert_eq!(app.session.doc.mesh().triangle_count(), tris, "the hole is filled again");
     }
 
     #[test]
     fn reconstruct_and_freeze_through_the_app_undo_and_survive_zremesher() {
         let mut app = App::new(12, false, usize::MAX);
-        let base_vertices = app.doc.mesh().vertex_count();
+        let base_vertices = app.session.doc.mesh().vertex_count();
         for _ in 0..2 {
-            assert!(app.doc.divide());
-            app.history.push(UndoStep::Divide(None));
+            assert!(app.session.doc.divide());
+            app.session.history.push(UndoStep::Divide(None));
         }
         // Lose the lowest level, then get it back.
-        app.doc.set_active(1);
-        app.doc.delete_lower();
+        app.session.doc.set_active(1);
+        app.session.doc.delete_lower();
         app.reconstruct_now();
-        assert_eq!(app.doc.top(), 2);
-        assert_eq!(app.doc.level_mesh(0).vertex_count(), base_vertices);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("Reconstruct Subdiv"));
+        assert_eq!(app.session.doc.top(), 2);
+        assert_eq!(app.session.doc.level_mesh(0).vertex_count(), base_vertices);
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("Reconstruct Subdiv"));
         app.history_jump(-1);
-        assert_eq!(app.doc.top(), 1);
+        assert_eq!(app.session.doc.top(), 1);
         app.history_jump(1);
-        assert_eq!(app.doc.top(), 2);
+        assert_eq!(app.session.doc.top(), 2);
         // Freeze, change the topology with ZRemesher, Unfreeze: the levels come back.
         app.freeze_now();
-        assert_eq!((app.doc.top(), app.doc.frozen_levels()), (0, 2));
+        assert_eq!((app.session.doc.top(), app.session.doc.frozen_levels()), (0, 2));
         app.workspace.zremesh.target_k = 0.3;
         app.zremesh_now();
-        assert_eq!(app.doc.frozen_levels(), 2, "frozen levels stay through ZRemesher");
+        assert_eq!(app.session.doc.frozen_levels(), 2, "frozen levels stay through ZRemesher");
         app.freeze_now();
-        assert_eq!((app.doc.top(), app.doc.frozen_levels()), (2, 0));
+        assert_eq!((app.session.doc.top(), app.session.doc.frozen_levels()), (2, 0));
         // Undo goes back to the frozen, remeshed lowest level.
         app.history_jump(-1);
-        assert_eq!((app.doc.top(), app.doc.frozen_levels()), (0, 2));
+        assert_eq!((app.session.doc.top(), app.session.doc.frozen_levels()), (0, 2));
     }
 
     #[test]
     fn a_simulation_hangs_the_unmasked_part_as_one_undo_step() {
         let mut app = App::new(24, false, usize::MAX);
-        let before = app.doc.mesh().positions.clone();
+        let before = app.session.doc.mesh().positions.clone();
         let mask: Vec<u8> = before.iter().map(|p| if p.y > 0.3 { 255 } else { 0 }).collect();
-        mask::replace(app.doc.mesh_mut(), mask);
+        mask::replace(app.session.doc.mesh_mut(), mask);
         app.workspace.dynamics.steps = 60;
         app.workspace.dynamics.floor = false;
         app.simulate();
         assert!(app.busy());
         app.poll_sim(true);
         assert!(!app.busy() && !app.workspace.simulating);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("Simulation"));
-        let after = app.doc.mesh().positions.clone();
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("Simulation"));
+        let after = app.session.doc.mesh().positions.clone();
         for (a, b) in before.iter().zip(&after) {
             if a.y > 0.3 {
                 assert_eq!(a, b, "pinned");
@@ -12954,7 +12692,7 @@ mod subtool_tests {
         let low = |p: &[Vec3]| p.iter().map(|q| q.y).fold(f32::INFINITY, f32::min);
         assert!(low(&after) < low(&before) - 0.1, "{} {}", low(&after), low(&before));
         app.history_jump(-1);
-        assert_eq!(app.doc.mesh().positions, before);
+        assert_eq!(app.session.doc.mesh().positions, before);
     }
 
     #[test]
@@ -12962,11 +12700,11 @@ mod subtool_tests {
         let mut app = App::new(16, false, usize::MAX);
         app.workspace.fiber = fiber::Settings { count: 120, ..Default::default() };
         app.workspace.fiber_preview = true;
-        let tools = app.subtools.len();
+        let tools = app.session.subtools.len();
         app.fiber_accept_now();
-        assert_eq!(app.subtools.len(), tools + 1);
-        assert!(app.subtools.last().unwrap().name.starts_with("Fibers_"));
-        assert_eq!(app.doc.mesh().vertex_count(), 120 * (6 * 4 + 2));
+        assert_eq!(app.session.subtools.len(), tools + 1);
+        assert!(app.session.subtools.last().unwrap().name.starts_with("Fibers_"));
+        assert_eq!(app.session.doc.mesh().vertex_count(), 120 * (6 * 4 + 2));
         assert!(!app.workspace.fiber_preview);
     }
 
@@ -13019,7 +12757,7 @@ mod subtool_tests {
         assert_eq!((sp.name.as_str(), sp.place.angle, sp.paint_through), ("sheet.png", 0.25, true));
         assert_eq!(sp.picture.rgba[0], [255, 0, 0, 255]);
         // A version 11 project has no pictures: opening it leaves none.
-        let packed = b.doc.pack_copy();
+        let packed = b.session.doc.pack_copy();
         let old = project::write_version(Vec::new(), &[("Old", true, &packed)], 0, 11).unwrap();
         std::fs::write(dir.join("old.klay"), old).unwrap();
         b.open_project(&dir.join("old.klay").to_string_lossy());
@@ -13070,14 +12808,14 @@ mod subtool_tests {
         app.camera.aspect = vp.x / vp.y;
         // The picture as tall as the canvas, over the model in the middle.
         app.workspace.spotlight.as_mut().unwrap().place.scale = vp.y / vp.x;
-        app.brush = Brush { kind: BrushKind::Paint, radius: 0.6, strength: 1.0, rgb_intensity: 1.0, paint: true, sculpt: false, color: [255, 255, 255], ..Brush::default() };
+        app.session.brush = Brush { kind: BrushKind::Paint, radius: 0.6, strength: 1.0, rgb_intensity: 1.0, paint: true, sculpt: false, color: [255, 255, 255], ..Brush::default() };
         let c = app.canvas_origin() + vp * 0.5;
         for (k, dx) in [-60.0f32, -30.0, 0.0, 30.0, 60.0].into_iter().enumerate() {
             app.cursor = c + Vec2::new(dx, 0.0);
             if k == 0 { app.begin_stroke() } else { app.apply_stroke() }
         }
         app.end_stroke();
-        let m = app.doc.mesh();
+        let m = app.session.doc.mesh();
         assert!(!m.colors.is_empty(), "painted");
         // Painted vertices on the screen's left are red, on its right blue (never white).
         let right = app.camera.forward().cross(app.camera.up()).normalize();
@@ -13160,8 +12898,8 @@ mod subtool_tests {
             let n = c.truncate() / c.w;
             app.canvas_origin() + Vec2::new((n.x + 1.0) * 0.5 * vp.x, (1.0 - n.y) * 0.5 * vp.y)
         };
-        let tree = |app: &App| app.doc.zspheres.clone().unwrap();
-        let last = |app: &App| app.history.names().0.last().cloned();
+        let tree = |app: &App| app.session.doc.zspheres.clone().unwrap();
+        let last = |app: &App| app.session.history.names().0.last().cloned();
         // Draw with X symmetry: a drag on the root's right side adds a sphere there and its
         // mirror image on the left, as one undo step.
         app.workspace.symmetry = true;
@@ -13206,50 +12944,50 @@ mod subtool_tests {
         app.history_jump(-1);
         assert_eq!(tree(&app).spheres.len(), 3);
         // The skin is a new subtool; the ZSpheres stay.
-        let tools = app.subtools.len();
+        let tools = app.session.subtools.len();
         app.make_adaptive_skin();
-        assert_eq!(app.subtools.len(), tools + 1);
-        assert!(app.doc.zspheres.is_none() && crate::wedge::closed(app.doc.mesh()));
+        assert_eq!(app.session.subtools.len(), tools + 1);
+        assert!(app.session.doc.zspheres.is_none() && crate::wedge::closed(app.session.doc.mesh()));
     }
 
     #[test]
     fn d_turns_dynamic_subdivision_on_and_apply_makes_it_real() {
         let mut app = App::new(4, false, usize::MAX);
-        let tris = app.doc.mesh().triangle_count();
+        let tris = app.session.doc.mesh().triangle_count();
         app.on_key(KeyCode::KeyD);
-        assert_eq!(app.subtools[app.active_tool].dynamic, Some(dynamic::Settings::default()));
+        assert_eq!(app.session.subtools[app.session.active_tool].dynamic, Some(dynamic::Settings::default()));
         // Smooth steps alone become real levels.
-        app.workspace.dynamic_subdiv = app.subtools[app.active_tool].dynamic;
+        app.workspace.dynamic_subdiv = app.session.subtools[app.session.active_tool].dynamic;
         app.dynamic_apply_now();
-        assert_eq!(app.doc.count(), 3);
-        assert_eq!(app.subtools[app.active_tool].dynamic, None);
+        assert_eq!(app.session.doc.count(), 3);
+        assert_eq!(app.session.subtools[app.session.active_tool].dynamic, None);
         // With QGrid the preview becomes new topology, one undo step.
         let mut app = App::new(4, false, usize::MAX);
-        app.subtools[app.active_tool].dynamic = Some(dynamic::Settings { smooth: 1, qgrid: 1, ..Default::default() });
+        app.session.subtools[app.session.active_tool].dynamic = Some(dynamic::Settings { smooth: 1, qgrid: 1, ..Default::default() });
         app.dynamic_apply_now();
-        assert_eq!((app.doc.count(), app.doc.mesh().triangle_count()), (1, tris * 16));
+        assert_eq!((app.session.doc.count(), app.session.doc.mesh().triangle_count()), (1, tris * 16));
         app.history_jump(-1);
-        assert_eq!(app.doc.mesh().triangle_count(), tris);
+        assert_eq!(app.session.doc.mesh().triangle_count(), tris);
         // Shift + D turns it off.
         app.on_key(KeyCode::KeyD);
         app.modifiers = ModifiersState::SHIFT;
         app.on_key(KeyCode::KeyD);
-        assert_eq!(app.subtools[app.active_tool].dynamic, None);
+        assert_eq!(app.session.subtools[app.session.active_tool].dynamic, None);
     }
 
     #[test]
     fn smart_resym_and_polish_by_features_are_one_undo_step_each() {
         let mut app = App::new(24, false, usize::MAX);
         app.deform(Deform::OffsetX, 30.0);
-        let before = app.doc.mesh().positions.clone();
+        let before = app.session.doc.mesh().positions.clone();
         app.smart_resym_now();
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("Smart ReSym"));
-        let after = app.doc.mesh().positions.clone();
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("Smart ReSym"));
+        let after = app.session.doc.mesh().positions.clone();
         assert!(after.iter().all(|p| p.x >= -1e-4) || after != before, "{}", app.status);
         app.history_jump(-1);
-        assert_eq!(app.doc.mesh().positions, before);
+        assert_eq!(app.session.doc.mesh().positions, before);
         app.deform(Deform::PolishFeatures, 50.0);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("Polish by Features"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("Polish by Features"));
     }
 
     #[test]
@@ -13265,7 +13003,7 @@ mod subtool_tests {
         app.uv_unwrap_now();
         app.bake_ask(bake::Kind::Normal);
         assert!(app.workspace.pending_notice.take().is_some_and(|n| n.contains("subdivision levels")));
-        assert!(app.doc.divide());
+        assert!(app.session.doc.divide());
         app.bake_ask(bake::Kind::Normal);
         app.poll_bake(true);
         assert!(app.status.starts_with("Normal map 256²"), "{}", app.status);
@@ -13284,60 +13022,60 @@ mod subtool_tests {
         let mut app = App::new(12, false, usize::MAX);
         app.primitive.kind = Primitive::Cube;
         app.append_primitive();
-        assert_eq!(app.active_tool, 1);
+        assert_eq!(app.session.active_tool, 1);
         // The cube gets a level with a bump on it, so its detail must ride along.
-        assert!(app.doc.divide());
-        let n1 = app.doc.mesh().vertex_count();
-        let bumped = app.doc.mesh().positions.iter().map(|p| if p.y > 0.0 { *p + Vec3::Y * 0.05 } else { *p }).collect::<Vec<_>>();
+        assert!(app.session.doc.divide());
+        let n1 = app.session.doc.mesh().vertex_count();
+        let bumped = app.session.doc.mesh().positions.iter().map(|p| if p.y > 0.0 { *p + Vec3::Y * 0.05 } else { *p }).collect::<Vec<_>>();
         app.reshape_shown("bump", &bumped);
-        let cube_before = app.doc.bounds();
-        let sphere_before = app.subtools[0].bounds;
-        let sphere_vertices = app.subtools[0].parked.as_ref().unwrap().packed.counts()[0];
+        let cube_before = app.session.doc.bounds();
+        let sphere_before = app.session.subtools[0].bounds;
+        let sphere_vertices = app.session.subtools[0].parked.as_ref().unwrap().packed.counts()[0];
         // TPoseMesh: one subtool of both lowest levels, the sources hidden.
         app.tpose_mesh();
-        assert_eq!(app.subtools.len(), 3);
-        assert_eq!(app.subtools[2].name, "TPoseMesh");
-        assert_eq!(app.active_tool, 2);
-        let cube_base = app.subtools[1].parked.as_ref().unwrap().packed.counts()[0];
-        assert_eq!(app.doc.mesh().vertex_count(), sphere_vertices + cube_base);
-        assert!(!app.subtools[0].visible && !app.subtools[1].visible);
-        assert_eq!(app.doc.mesh().groups.iter().copied().max(), Some(1), "one polygroup per source");
+        assert_eq!(app.session.subtools.len(), 3);
+        assert_eq!(app.session.subtools[2].name, "TPoseMesh");
+        assert_eq!(app.session.active_tool, 2);
+        let cube_base = app.session.subtools[1].parked.as_ref().unwrap().packed.counts()[0];
+        assert_eq!(app.session.doc.mesh().vertex_count(), sphere_vertices + cube_base);
+        assert!(!app.session.subtools[0].visible && !app.session.subtools[1].visible);
+        assert_eq!(app.session.doc.mesh().groups.iter().copied().max(), Some(1), "one polygroup per source");
         // Pose it: everything up by half a unit.
         app.apply_transform(Affine::translation(Vec3::Y * 0.5));
         // TPose → SubT: the pose lands on both, the TPoseMesh goes, the sources show.
         app.tpose_to_subtools();
-        assert_eq!(app.subtools.len(), 2, "{}", app.status);
-        assert!(app.tpose.is_none() && app.subtools.iter().all(|t| t.visible));
+        assert_eq!(app.session.subtools.len(), 2, "{}", app.status);
+        assert!(app.tpose.is_none() && app.session.subtools.iter().all(|t| t.visible));
         assert!(app.status.starts_with("TPose → SubT: 2 subtools"), "{}", app.status);
-        let cube = app.subtools.iter().position(|t| t.name.starts_with("Cube")).unwrap();
+        let cube = app.session.subtools.iter().position(|t| t.name.starts_with("Cube")).unwrap();
         let sphere = 1 - cube;
-        let cb = app.subtools[cube].bounds;
-        let sb = app.subtools[sphere].bounds;
+        let cb = app.session.subtools[cube].bounds;
+        let sb = app.session.subtools[sphere].bounds;
         assert!((cb.min.y - cube_before.min.y - 0.5).abs() < 1e-3 && (cb.max.y - cube_before.max.y - 0.5).abs() < 1e-3, "{cb:?} vs {cube_before:?}");
         assert!((sb.min.y - sphere_before.min.y - 0.5).abs() < 1e-3, "{sb:?} vs {sphere_before:?}");
         // The cube is the active one (posed last), still two levels, the bump on top.
-        if app.active_tool != cube {
+        if app.session.active_tool != cube {
             app.select_subtool(cube);
         }
-        assert_eq!(app.doc.count(), 2);
-        assert_eq!(app.doc.mesh().vertex_count(), n1);
-        let top: Vec<Vec3> = app.doc.mesh().positions.clone();
+        assert_eq!(app.session.doc.count(), 2);
+        assert_eq!(app.session.doc.mesh().vertex_count(), n1);
+        let top: Vec<Vec3> = app.session.doc.mesh().positions.clone();
         for (p, q) in top.iter().zip(&bumped) {
             assert!((*p - *q - Vec3::Y * 0.5).length() < 1e-4, "{p:?} vs {q:?}");
         }
         // Its own undo step takes the pose off again.
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("TPose → SubT"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("TPose → SubT"));
         app.history_jump(-1);
-        for (p, q) in app.doc.mesh().positions.iter().zip(&bumped) {
+        for (p, q) in app.session.doc.mesh().positions.iter().zip(&bumped) {
             assert!((*p - *q).length() < 1e-4);
         }
         // A changed TPoseMesh is refused, and deleting it frees the sources.
         app.tpose_mesh();
-        assert!(app.doc.divide());
+        assert!(app.session.doc.divide());
         app.tpose_to_subtools();
-        assert!(app.tpose.is_some() && app.subtools.len() == 3, "{}", app.status);
+        assert!(app.tpose.is_some() && app.session.subtools.len() == 3, "{}", app.status);
         app.delete_subtool();
-        assert!(app.tpose.is_none() && app.subtools.len() == 2 && app.subtools.iter().all(|t| t.visible));
+        assert!(app.tpose.is_none() && app.session.subtools.len() == 2 && app.session.subtools.iter().all(|t| t.visible));
     }
 
     #[test]
@@ -13348,12 +13086,12 @@ mod subtool_tests {
         let mut app = App::new(12, false, usize::MAX);
         app.primitive.kind = Primitive::Cube;
         app.append_primitive();
-        assert_eq!(app.active_tool, 1);
+        assert_eq!(app.session.active_tool, 1);
         // The cube: painted, unwrapped, divided, with all three maps baked.
-        let n = app.doc.mesh().vertex_count();
-        app.doc.mesh_mut().colors = vec![[200, 30, 30, 255]; n];
+        let n = app.session.doc.mesh().vertex_count();
+        app.session.doc.mesh_mut().colors = vec![[200, 30, 30, 255]; n];
         app.uv_unwrap_now();
-        assert!(app.doc.divide());
+        assert!(app.session.doc.divide());
         app.workspace.bake.size = 64;
         for (kind, file) in [(bake::Kind::Normal, "n.png"), (bake::Kind::Color, "c.png"), (bake::Kind::Displacement, "d.exr")] {
             app.map_path = at(file);
@@ -13362,9 +13100,9 @@ mod subtool_tests {
             assert!(app.status.contains("saved"), "{}", app.status);
         }
         assert_eq!(app.baked.len(), 3);
-        assert!(app.baked.iter().all(|b| b.subtool == app.subtools[1].id && b.gl_tangent));
+        assert!(app.baked.iter().all(|b| b.subtool == app.session.subtools[1].id && b.gl_tangent));
         // Shown at the lowest level: UVs and the two PNG maps go in; the EXR is named.
-        app.doc.set_active(0);
+        app.session.doc.set_active(0);
         app.workspace.layout.print.scale = 10.0;
         app.gltf_path = at("model.glb");
         app.export_gltf(true);
@@ -13374,7 +13112,7 @@ mod subtool_tests {
         let (text, bin) = gltf::chunks(&bytes).unwrap();
         let doc = gltf::json::parse(text).unwrap();
         assert_eq!(doc.get("nodes").arr().len(), 2);
-        assert_eq!(doc.get("nodes").at(1).get("name").str(), app.subtools[1].name);
+        assert_eq!(doc.get("nodes").at(1).get("name").str(), app.session.subtools[1].name);
         let cube = doc.get("meshes").at(1).get("primitives").at(0);
         let sphere = doc.get("meshes").at(0).get("primitives").at(0);
         assert!(!cube.get("attributes").get("TEXCOORD_0").is_null(), "UVs at level 0");
@@ -13391,10 +13129,10 @@ mod subtool_tests {
         assert!(doc.get("materials").at(sphere.get("material").int()).get("normalTexture").is_null());
         // Metres: 10 mm a unit, so the cube's bounds times 0.01.
         let pos = doc.get("accessors").at(cube.get("attributes").get("POSITION").int());
-        let b = app.doc.bounds();
+        let b = app.session.doc.bounds();
         assert!((pos.get("max").at(0).num() - (b.max.x * 0.01) as f64).abs() < 1e-6 && (pos.get("min").at(1).num() - (b.min.y * 0.01) as f64).abs() < 1e-6, "{pos:?} vs {b:?}");
         // At level 1 there are no UVs, so the maps stay out and the polypaint goes as colours.
-        app.doc.set_active(1);
+        app.session.doc.set_active(1);
         app.export_gltf(true);
         assert!(app.status.contains("not embedded at level 1") && !app.status.contains("maps embedded"), "{}", app.status);
         let bytes = std::fs::read(&app.gltf_path).unwrap();
@@ -13405,10 +13143,10 @@ mod subtool_tests {
         // The active subtool alone; a hidden subtool is left out.
         app.export_gltf(false);
         assert!(app.status.starts_with("Exported 1 subtools"), "{}", app.status);
-        app.subtools[0].visible = false;
+        app.session.subtools[0].visible = false;
         app.export_gltf(true);
         assert!(app.status.starts_with("Exported 1 subtools"), "{}", app.status);
-        app.subtools[0].visible = true;
+        app.session.subtools[0].visible = true;
         // Without a window the dialogs fall back to the stored path.
         app.ask_file(file_dialog::Ask::ExportGltf);
         assert!(matches!(app.pending_doc, Some(DocOp::ExportGltf { all: true })));
@@ -13417,12 +13155,12 @@ mod subtool_tests {
         app.pending_doc = None;
         // `--export-gltf` runs after the start-up bakes and `--level`, so a fresh colour map
         // goes in at the lowest level.
-        app.doc.set_active(1);
+        app.session.doc.set_active(1);
         app.bake_on_start.push((bake::Kind::Color, at("c2.png")));
         app.level_on_start = Some(0);
         app.gltf_on_start = Some(at("start.glb"));
         app.bake_at_start();
-        assert_eq!((app.gltf_path.as_str(), app.doc.active()), (at("start.glb").as_str(), 0));
+        assert_eq!((app.gltf_path.as_str(), app.session.doc.active()), (at("start.glb").as_str(), 0));
         assert!(app.status.contains("2 baked maps embedded"), "{}", app.status);
         assert!(app.baked.iter().any(|b| b.kind == bake::Kind::Color && b.path == at("c2.png")));
         // A map baked in object space is named, not embedded.
@@ -13438,24 +13176,24 @@ mod subtool_tests {
     #[test]
     fn uv_unwrap_undoes_survives_divide_exports_and_goes_with_new_topology() {
         let mut app = App::new(24, false, usize::MAX);
-        let tris = app.doc.mesh().triangle_count();
+        let tris = app.session.doc.mesh().triangle_count();
         app.uv_unwrap_now();
-        assert_eq!(app.doc.uvs().len(), tris);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("UV Unwrap"));
-        assert!(app.doc.uvs().iter().flatten().all(|q| (0.0..=1.0).contains(&q.x) && (0.0..=1.0).contains(&q.y)));
+        assert_eq!(app.session.doc.uvs().len(), tris);
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("UV Unwrap"));
+        assert!(app.session.doc.uvs().iter().flatten().all(|q| (0.0..=1.0).contains(&q.x) && (0.0..=1.0).contains(&q.y)));
         app.update_uv_layout();
         let (mapped, stats) = app.workspace.uv_info.clone().expect("the section shows them");
         assert_eq!(mapped, tris);
         assert!(stats.is_some_and(|s| s.charts >= 1));
         assert!(app.workspace.uv_layout.is_some());
-        let uvs = app.doc.uvs().to_vec();
+        let uvs = app.session.doc.uvs().to_vec();
         // Undo, redo.
         app.history_jump(-1);
-        assert!(app.doc.uvs().is_empty());
+        assert!(app.session.doc.uvs().is_empty());
         app.update_uv_layout();
         assert!(app.workspace.uv_layout.is_none() && app.workspace.uv_info.is_none());
         app.history_jump(1);
-        assert_eq!(app.doc.uvs(), &uvs[..]);
+        assert_eq!(app.session.doc.uvs(), &uvs[..]);
         // Exported with the lowest level shown: vt lines and v/vt/vn faces.
         let dir = std::env::temp_dir().join(format!("klay-uv-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -13463,73 +13201,73 @@ mod subtool_tests {
         app.export_subtool_obj();
         let obj = std::fs::read_to_string(dir.join("mapped.obj")).unwrap();
         let vt = obj.lines().filter(|l| l.starts_with("vt ")).count();
-        assert!(vt > app.doc.mesh().vertex_count(), "{vt} vt lines: seams split UVs");
+        assert!(vt > app.session.doc.mesh().vertex_count(), "{vt} vt lines: seams split UVs");
         let face = obj.lines().find(|l| l.starts_with("f ")).unwrap();
         assert!(face.split(' ').skip(1).all(|c| c.split('/').count() == 3 && !c.contains("//")), "{face}");
         // Divide keeps them on the base; a higher level exports without.
-        assert!(app.doc.divide());
-        app.history.push(UndoStep::Divide(None));
-        assert_eq!(app.doc.uvs(), &uvs[..]);
+        assert!(app.session.doc.divide());
+        app.session.history.push(UndoStep::Divide(None));
+        assert_eq!(app.session.doc.uvs(), &uvs[..]);
         app.export_subtool_obj();
         let obj = std::fs::read_to_string(dir.join("mapped.obj")).unwrap();
         assert!(!obj.contains("\nvt "));
         let _ = std::fs::remove_dir_all(&dir);
         // Delete UVs undoes too.
         app.uv_delete_now();
-        assert!(app.doc.uvs().is_empty());
+        assert!(app.session.doc.uvs().is_empty());
         app.history_jump(-1);
-        assert_eq!(app.doc.uvs(), &uvs[..]);
+        assert_eq!(app.session.doc.uvs(), &uvs[..]);
         // New topology has none.
         let mut app = App::new(24, false, usize::MAX);
         app.uv_unwrap_now();
         app.workspace.zremesh.target_k = 0.3;
         app.zremesh_now();
-        assert!(app.doc.uvs().is_empty());
+        assert!(app.session.doc.uvs().is_empty());
         app.history_jump(-1);
-        assert_eq!(app.doc.uvs().len(), app.doc.mesh().triangle_count(), "undo brings the old mesh and its UVs");
+        assert_eq!(app.session.doc.uvs().len(), app.session.doc.mesh().triangle_count(), "undo brings the old mesh and its UVs");
     }
 
     #[test]
     fn decimation_runs_in_the_background_replaces_the_levels_and_undoes() {
         let mut app = App::new(40, false, usize::MAX);
-        assert!(app.doc.divide());
-        app.history.push(UndoStep::Divide(None));
-        let (tris, levels) = (app.doc.mesh().triangle_count(), app.doc.count());
-        let shown = app.doc.mesh().positions.clone();
+        assert!(app.session.doc.divide());
+        app.session.history.push(UndoStep::Divide(None));
+        let (tris, levels) = (app.session.doc.mesh().triangle_count(), app.session.doc.count());
+        let shown = app.session.doc.mesh().positions.clone();
         app.workspace.decimation.keep_percent = 10.0;
         app.start_decimation();
         assert!(app.busy(), "nothing else starts while it runs");
         app.poll_geo(true);
         assert!(!app.busy());
-        let after = app.doc.mesh().triangle_count();
+        let after = app.session.doc.mesh().triangle_count();
         assert!(after <= tris / 10 + tris / 500 && after > tris / 12, "{tris} → {after}");
-        assert_eq!(app.doc.count(), 1, "one level now");
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("Decimation"));
+        assert_eq!(app.session.doc.count(), 1, "one level now");
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("Decimation"));
         // Undo brings the levels back, at the level shown before.
         app.history_jump(-1);
-        assert_eq!(app.doc.count(), levels);
-        assert_eq!(app.doc.mesh().positions, shown);
+        assert_eq!(app.session.doc.count(), levels);
+        assert_eq!(app.session.doc.mesh().positions, shown);
         // An edit while it runs drops the result.
         app.start_decimation();
-        let edits = app.history.edits();
-        app.history.push(UndoStep::Divide(None));
-        assert_ne!(app.history.edits(), edits);
+        let edits = app.session.history.edits();
+        app.session.history.push(UndoStep::Divide(None));
+        assert_ne!(app.session.history.edits(), edits);
         app.poll_geo(true);
-        assert_eq!(app.doc.mesh().triangle_count(), tris, "dropped");
+        assert_eq!(app.session.doc.mesh().triangle_count(), tris, "dropped");
     }
 
     #[test]
     fn a_geometry_job_runs_in_the_background_and_lands_as_one_undo_step() {
         let mut app = App::new(40, false, usize::MAX);
-        let before = app.doc.mesh().positions.clone();
-        let edits = app.history.edits();
+        let before = app.session.doc.mesh().positions.clone();
+        let edits = app.session.history.edits();
         app.workspace.zremesh.target_k = 0.5;
         app.start_zremesh();
         assert!(app.busy() && app.geo.is_some(), "the job runs");
         app.update_job_notice();
         let notice = app.workspace.job.clone().expect("the workspace shows it");
         assert_eq!((notice.name.as_str(), notice.stop), ("ZRemesher", false));
-        assert_eq!(app.doc.mesh().positions, before, "the model waits for it");
+        assert_eq!(app.session.doc.mesh().positions, before, "the model waits for it");
         // A second job, an edit of the subtool under it and a simulation are refused.
         app.start_decimation();
         app.start_uv_unwrap();
@@ -13537,30 +13275,30 @@ mod subtool_tests {
         assert!(app.sim.is_none());
         assert_eq!(app.geo.as_ref().map(|j| j.name), Some("ZRemesher"));
         app.divide();
-        assert_eq!(app.doc.count(), 1, "Divide waits");
+        assert_eq!(app.session.doc.count(), 1, "Divide waits");
         app.poll_geo(true);
         assert!(!app.busy() && app.geo.is_none() && app.workspace.job.is_none());
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("ZRemesher"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("ZRemesher"));
         assert!(app.status.starts_with("ZRemesher: ") && app.status.contains(" quads"), "{}", app.status);
-        let quads = app.doc.mesh().triangle_count() / 2;
+        let quads = app.session.doc.mesh().triangle_count() / 2;
         assert!((250..800).contains(&quads), "{quads} quads");
         app.history_jump(-1);
-        assert_eq!(app.doc.mesh().positions, before, "undo brings the old mesh back");
-        assert_eq!(app.history.edits(), edits + 2, "one step there, one back");
+        assert_eq!(app.session.doc.mesh().positions, before, "undo brings the old mesh back");
+        assert_eq!(app.session.history.edits(), edits + 2, "one step there, one back");
         // A Remesh from the Wedge toggle turns Remesh on when it lands, not before.
         app.pending_geo = Some(GeoOp::WedgeToggle);
         app.run_pending_geo();
-        assert!(app.geo.is_some() && !app.subtools[0].wedge);
+        assert!(app.geo.is_some() && !app.session.subtools[0].wedge);
         app.poll_geo(true);
-        assert!(app.subtools[0].wedge);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("Remesh"));
+        assert!(app.session.subtools[0].wedge);
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("Remesh"));
     }
 
     #[test]
     fn a_cancelled_job_leaves_the_mesh_unchanged_and_frees_the_slot() {
         let mut app = App::new(40, false, usize::MAX);
-        let before = app.doc.mesh().positions.clone();
-        let edits = app.history.edits();
+        let before = app.session.doc.mesh().positions.clone();
+        let edits = app.session.history.edits();
         app.workspace.zremesh.target_k = 0.5;
         app.start_zremesh();
         let flag = app.geo.as_ref().unwrap().cancel.clone();
@@ -13571,9 +13309,9 @@ mod subtool_tests {
         // Whatever the thread still makes never lands.
         std::thread::sleep(std::time::Duration::from_millis(400));
         app.poll_geo(false);
-        assert_eq!(app.doc.mesh().positions, before);
-        assert_eq!(app.history.edits(), edits);
-        assert_ne!(app.history.names().0.last().map(String::as_str), Some("ZRemesher"));
+        assert_eq!(app.session.doc.mesh().positions, before);
+        assert_eq!(app.session.history.edits(), edits);
+        assert_ne!(app.session.history.names().0.last().map(String::as_str), Some("ZRemesher"));
         // Esc cancels too, and the slot is free for the next job.
         app.start_decimation();
         assert!(app.geo.is_some());
@@ -13582,9 +13320,9 @@ mod subtool_tests {
         app.workspace.decimation.keep_percent = 10.0;
         app.start_decimation();
         app.poll_geo(true);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("Decimation"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("Decimation"));
         app.cancel_geo();
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("Decimation"), "nothing to cancel");
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("Decimation"), "nothing to cancel");
     }
 
     #[test]
@@ -13593,13 +13331,13 @@ mod subtool_tests {
         app.workspace.zremesh.target_k = 1.0;
         app.workspace.zremesh.adaptive = 0.0;
         // Paint the top red.
-        let mesh = app.doc.mesh_mut();
+        let mesh = app.session.doc.mesh_mut();
         mesh.colors = mesh.positions.iter().map(|p| if p.y > 0.0 { [230, 20, 20, 255] } else { [0; 4] }).collect();
         app.workspace.zremesh.use_polypaint = true;
         app.workspace.zremesh.color_density = 4.0;
         app.workspace.symmetry = true;
         app.zremesh_now();
-        let m = app.doc.mesh();
+        let m = app.session.doc.mesh();
         // Mirror image of every vertex, and more quads on top.
         let key = |p: Vec3| ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64, (p.z * 1e4).round() as i64);
         let all: std::collections::HashSet<_> = m.positions.iter().map(|&p| key(p)).collect();
@@ -13609,7 +13347,7 @@ mod subtool_tests {
             (u + (y > 0.2) as usize, d + (y < -0.2) as usize)
         });
         assert!(up > down * 2, "{up} on top, {down} below");
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("ZRemesher"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("ZRemesher"));
     }
 
     #[test]
@@ -13647,19 +13385,19 @@ mod subtool_tests {
     #[test]
     fn zremesher_rebuilds_the_subtool_in_quads_as_one_undo_step() {
         let mut app = App::new(40, false, usize::MAX);
-        let before = app.doc.mesh().positions.clone();
+        let before = app.session.doc.mesh().positions.clone();
         app.workspace.zremesh.target_k = 0.5;
         app.zremesh_now();
-        let quads = app.doc.mesh().triangle_count() / 2;
+        let quads = app.session.doc.mesh().triangle_count() / 2;
         assert!((250..800).contains(&quads), "{quads} quads");
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("ZRemesher"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("ZRemesher"));
         app.history_jump(-1);
-        assert_eq!(app.doc.mesh().positions, before);
+        assert_eq!(app.session.doc.mesh().positions, before);
         // With subdivision levels it refuses.
-        assert!(app.doc.divide());
-        let n = app.doc.mesh().vertex_count();
+        assert!(app.session.doc.divide());
+        let n = app.session.doc.mesh().vertex_count();
         app.zremesh_now();
-        assert_eq!(app.doc.mesh().vertex_count(), n);
+        assert_eq!(app.session.doc.mesh().vertex_count(), n);
     }
 
     #[test]
@@ -13671,10 +13409,10 @@ mod subtool_tests {
         app.replace_active_mesh(SculptMesh::from_raw(p, i));
         // Duplicate, select the copy, ZRemesh it.
         app.duplicate_subtool();
-        app.select_subtool(app.active_tool + 1);
+        app.select_subtool(app.session.active_tool + 1);
         app.workspace.zremesh.target_k = 1.0;
         app.zremesh_now();
-        let err = |app: &App| app.doc.mesh().positions.iter().map(|p| (p.length() - bump(p.normalize())).abs()).fold(0.0f32, f32::max);
+        let err = |app: &App| app.session.doc.mesh().positions.iter().map(|p| (p.length() - bump(p.normalize())).abs()).fold(0.0f32, f32::max);
         // Divide twice, projecting at each level.
         app.project_all_now();
         for _ in 0..2 {
@@ -13682,20 +13420,20 @@ mod subtool_tests {
             let smoothed = err(&app);
             app.project_all_now();
             let projected = err(&app);
-            assert!(projected < smoothed * 0.3 && projected < 0.006, "level {}: {smoothed} -> {projected}", app.doc.active());
+            assert!(projected < smoothed * 0.3 && projected < 0.006, "level {}: {smoothed} -> {projected}", app.session.doc.active());
         }
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("ProjectAll"));
-        let after = app.doc.mesh().positions.clone();
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("ProjectAll"));
+        let after = app.session.doc.mesh().positions.clone();
         app.history_jump(-1);
-        assert_ne!(app.doc.mesh().positions, after, "undoes");
+        assert_ne!(app.session.doc.mesh().positions, after, "undoes");
         app.history_jump(1);
-        assert_eq!(app.doc.mesh().positions, after, "redoes");
+        assert_eq!(app.session.doc.mesh().positions, after, "redoes");
         // With the sculpt hidden there is nothing to project from.
-        let src = app.active_tool - 1;
+        let src = app.session.active_tool - 1;
         app.toggle_subtool(src);
-        let before = app.history.edits();
+        let before = app.session.history.edits();
         app.project_all_now();
-        assert_eq!(app.history.edits(), before);
+        assert_eq!(app.session.history.edits(), before);
     }
 
     #[test]
@@ -13704,16 +13442,16 @@ mod subtool_tests {
         let (p, i) = cube_sphere(24, 0.6);
         let bite = SculptMesh::from_raw(p.into_iter().map(|q| q + Vec3::new(0.0, 0.0, 0.9)).collect(), i);
         app.insert_after_active(vec![("Bite".into(), bite)]);
-        app.subtools[1].boolean = boolean::BoolOp::Subtract;
+        app.session.subtools[1].boolean = boolean::BoolOp::Subtract;
         app.workspace.boolean_resolution = 160.0;
         app.workspace.live_boolean = true;
         app.make_boolean_mesh();
-        assert_eq!(app.subtools.len(), 3);
-        assert_eq!(app.active_tool, 2);
-        assert_eq!(app.subtools[2].name, "Boolean 1");
-        assert!(!app.subtools[0].visible && !app.subtools[1].visible, "the operands are hidden");
+        assert_eq!(app.session.subtools.len(), 3);
+        assert_eq!(app.session.active_tool, 2);
+        assert_eq!(app.session.subtools[2].name, "Boolean 1");
+        assert!(!app.session.subtools[0].visible && !app.session.subtools[1].visible, "the operands are hidden");
         assert!(!app.workspace.live_boolean);
-        let m = app.doc.mesh();
+        let m = app.session.doc.mesh();
         assert!(m.triangle_count() > 1000);
         assert!(m.positions.iter().all(|p| p.distance(Vec3::new(0.0, 0.0, 0.9)) > 0.55), "the bite is gone");
         assert!(m.positions.iter().any(|p| p.z < -0.95), "the far side stays");
@@ -13725,11 +13463,11 @@ mod subtool_tests {
         app.camera.aspect = 1.6;
         app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
         app.workspace.sculptris = true;
-        app.workspace.select_brush(&mut app.brush, BrushKind::Draw);
-        app.brush.radius = 0.3;
-        app.brush.strength = 0.5;
-        let before = app.doc.mesh().positions.clone();
-        let tris = app.doc.mesh().triangle_count();
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::Draw);
+        app.session.brush.radius = 0.3;
+        app.session.brush.strength = 0.5;
+        let before = app.session.doc.mesh().positions.clone();
+        let tris = app.session.doc.mesh().triangle_count();
         let c = app.project(Vec3::new(0.0, 0.0, 1.0));
         let stroke = |app: &mut App, from: Vec2, to: Vec2| {
             app.cursor_moved(from, false);
@@ -13740,12 +13478,12 @@ mod subtool_tests {
             app.left_release();
         };
         stroke(&mut app, c - Vec2::new(60.0, 0.0), c + Vec2::new(60.0, 0.0));
-        let after = app.doc.mesh().triangle_count();
+        let after = app.session.doc.mesh().triangle_count();
         assert!(after > tris + 200, "{tris} → {after}");
         // The stroke still raised the surface where it went.
-        let top = app.doc.mesh().positions.iter().map(|p| p.z).fold(f32::MIN, f32::max);
+        let top = app.session.doc.mesh().positions.iter().map(|p| p.z).fold(f32::MIN, f32::max);
         assert!(top > 1.0, "{top}");
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("Draw"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("Draw"));
         // Undo keeps only the region the stroke changed, and puts the same surface back
         // (its vertices may come back in another order).
         let sorted = |p: &[Vec3]| {
@@ -13753,21 +13491,21 @@ mod subtool_tests {
             v.sort_unstable();
             v
         };
-        let sculpted = sorted(&app.doc.mesh().positions);
-        let kept = app.history.bytes_last();
+        let sculpted = sorted(&app.session.doc.mesh().positions);
+        let kept = app.session.history.bytes_last();
         assert!(kept < 48 * after, "undo holds {kept} bytes");
         app.history_jump(-1);
-        assert_eq!(sorted(&app.doc.mesh().positions), sorted(&before));
-        assert_eq!(app.doc.mesh().triangle_count(), tris);
+        assert_eq!(sorted(&app.session.doc.mesh().positions), sorted(&before));
+        assert_eq!(app.session.doc.mesh().triangle_count(), tris);
         app.history_jump(1);
-        assert_eq!(app.doc.mesh().triangle_count(), after);
-        assert_eq!(sorted(&app.doc.mesh().positions), sculpted);
+        assert_eq!(app.session.doc.mesh().triangle_count(), after);
+        assert_eq!(sorted(&app.session.doc.mesh().positions), sculpted);
         // With subdivision levels it sculpts as usual.
         app.history_jump(-1);
-        assert!(app.doc.divide());
-        let n = app.doc.mesh().triangle_count();
+        assert!(app.session.doc.divide());
+        let n = app.session.doc.mesh().triangle_count();
         stroke(&mut app, c - Vec2::new(60.0, 0.0), c + Vec2::new(60.0, 0.0));
-        assert_eq!(app.doc.mesh().triangle_count(), n);
+        assert_eq!(app.session.doc.mesh().triangle_count(), n);
     }
 
     #[test]
@@ -13775,10 +13513,10 @@ mod subtool_tests {
         let mut app = App::new(16, false, usize::MAX);
         app.camera.aspect = 1.6;
         app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
-        app.workspace.select_brush(&mut app.brush, BrushKind::InsertMesh);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::InsertMesh);
         app.workspace.insert_shape = Primitive::Cube;
-        let before = app.doc.mesh().vertex_count();
-        let groups = app.doc.mesh().max_group();
+        let before = app.session.doc.mesh().vertex_count();
+        let groups = app.session.doc.mesh().max_group();
         let c = app.project(Vec3::new(0.0, 0.0, 1.0));
         let press = |app: &mut App, to: Vec2| {
             app.cursor_moved(c, false);
@@ -13789,7 +13527,7 @@ mod subtool_tests {
             app.left_release();
         };
         press(&mut app, c + Vec2::new(60.0, 0.0));
-        let mesh = app.doc.mesh();
+        let mesh = app.session.doc.mesh();
         let n = mesh.vertex_count();
         assert!(n > before, "the cube went in");
         assert_eq!(mesh.max_group(), groups + 1);
@@ -13801,20 +13539,20 @@ mod subtool_tests {
         assert!((mid - Vec3::new(0.0, 0.0, 1.0)).length() < 0.05, "{mid}");
         let world = (app.view().unproject_at(app.canvas_cursor(), mid) - mid).length();
         assert!(((hi.x - lo.x) * 0.5 / world - 1.0).abs() < 0.1, "{} vs {world}", (hi.x - lo.x) * 0.5);
-        assert_eq!(app.history.names().0.last().map(String::as_str), Some("Insert Cube"));
+        assert_eq!(app.session.history.names().0.last().map(String::as_str), Some("Insert Cube"));
         // One undo takes the cube and the mask away; redo puts both back.
         app.history_jump(-1);
-        assert_eq!(app.doc.mesh().vertex_count(), before);
-        assert!(app.doc.mesh().mask.iter().all(|&m| m == 0));
+        assert_eq!(app.session.doc.mesh().vertex_count(), before);
+        assert!(app.session.doc.mesh().mask.iter().all(|&m| m == 0));
         app.history_jump(1);
-        assert_eq!(app.doc.mesh().vertex_count(), n);
-        assert_eq!(app.doc.mesh().mask[0], 255);
+        assert_eq!(app.session.doc.mesh().vertex_count(), n);
+        assert_eq!(app.session.doc.mesh().mask[0], 255);
         // With subdivision levels it refuses.
         app.history_jump(-1);
-        assert!(app.doc.divide());
-        let levels = app.doc.mesh().vertex_count();
+        assert!(app.session.doc.divide());
+        let levels = app.session.doc.mesh().vertex_count();
         press(&mut app, c + Vec2::new(60.0, 0.0));
-        assert_eq!(app.doc.mesh().vertex_count(), levels);
+        assert_eq!(app.session.doc.mesh().vertex_count(), levels);
     }
 
     fn worst(a: &[Vec3], b: &[Vec3]) -> f32 {
@@ -13830,14 +13568,14 @@ mod subtool_tests {
         // Two subtools; the active one divided once and sculpted at the top level.
         let mut app = App::new(12, false, usize::MAX);
         app.append_primitive();
-        assert!(app.doc.divide());
-        let hit = app.doc.mesh().positions[0];
+        assert!(app.session.doc.divide());
+        let hit = app.session.doc.mesh().positions[0];
         let mut stroke = Stroke::begin(false, false, false);
-        stroke.dab(app.doc.mesh_mut(), &Brush { radius: 0.3, strength: 1.0, ..Brush::default() }, hit, hit.normalize(), -Vec3::Z, (hit * 3.0, -hit));
-        let snapshot = stroke.end(app.doc.mesh_mut()).unwrap();
-        app.doc.finish_stroke(1, snapshot);
-        let name = app.subtools[app.active_tool].name.clone();
-        let sculpted = app.doc.pack_copy().unpack().mesh().positions.clone();
+        stroke.dab(app.session.doc.mesh_mut(), &Brush { radius: 0.3, strength: 1.0, ..Brush::default() }, hit, hit.normalize(), -Vec3::Z, (hit * 3.0, -hit));
+        let snapshot = stroke.end(app.session.doc.mesh_mut()).unwrap();
+        app.session.doc.finish_stroke(1, snapshot);
+        let name = app.session.subtools[app.session.active_tool].name.clone();
+        let sculpted = app.session.doc.pack_copy().unpack().mesh().positions.clone();
         app.subtool_path = path.to_string_lossy().into_owned();
         app.save_subtool();
         // The file holds that subtool alone, with both levels; Open reads it.
@@ -13848,23 +13586,23 @@ mod subtool_tests {
         // Load adds it to another model, parked at the end; the active subtool stays.
         let mut other = App::new(10, false, usize::MAX);
         other.subtool_path = app.subtool_path.clone();
-        let before = other.doc.mesh().positions.clone();
+        let before = other.session.doc.mesh().positions.clone();
         other.load_subtools();
-        assert_eq!(other.subtools.len(), 2);
-        assert_eq!((other.active_tool, other.subtools[1].name.as_str()), (0, name.as_str()));
-        assert_eq!(other.doc.mesh().positions, before);
+        assert_eq!(other.session.subtools.len(), 2);
+        assert_eq!((other.session.active_tool, other.session.subtools[1].name.as_str()), (0, name.as_str()));
+        assert_eq!(other.session.doc.mesh().positions, before);
         other.activate(1);
-        assert_eq!(other.doc.count(), 2);
-        assert_eq!(worst(&other.doc.mesh().positions, &sculpted), 0.0, "levels and sculpting came back exactly");
+        assert_eq!(other.session.doc.count(), 2);
+        assert_eq!(worst(&other.session.doc.mesh().positions, &sculpted), 0.0, "levels and sculpting came back exactly");
         // A file that is not a project adds nothing.
         std::fs::write(&path, b"not a project").unwrap();
         other.load_subtools();
-        assert_eq!(other.subtools.len(), 2);
+        assert_eq!(other.session.subtools.len(), 2);
         // Export OBJ writes the active subtool alone, next to the path.
         app.subtool_path = path.to_string_lossy().into_owned();
         app.export_subtool_obj();
         let obj = std::fs::read_to_string(path.with_extension("obj")).unwrap();
-        assert_eq!(obj.lines().filter(|l| l.starts_with("v ")).count(), app.doc.mesh().vertex_count());
+        assert_eq!(obj.lines().filter(|l| l.starts_with("v ")).count(), app.session.doc.mesh().vertex_count());
         assert_eq!(obj.lines().filter(|l| l.starts_with("o ")).count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13886,7 +13624,7 @@ mod subtool_tests {
         assert_eq!(project.tools.len(), 2);
         let thumbnail = model_thumbnail::from_file(&dir.join("QuickSave_1.klay"), false).unwrap();
         assert!(thumbnail.pixels.iter().any(|p| p.a() != 0));
-        assert_eq!(app.quicksaved_at.1, app.history.edits());
+        assert_eq!(app.quicksaved_at.1, app.session.history.edits());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13911,15 +13649,15 @@ mod subtool_tests {
         assert!(preview.pixels.iter().any(|p| p.a() != 0));
         let mut app = App::new(8, false, 100_000);
         app.apply_lightbox(workspace::lightbox::Action::Mesh(path.clone()));
-        assert_eq!((app.subtools.len(), app.active_tool), (3, 2), "{}", app.status);
-        assert_eq!((&*app.subtools[1].name, &*app.subtools[2].name), ("Left", "Right"));
-        assert_eq!(app.subtools[1].bounds.min.x, -1.0);
-        assert_eq!(app.doc.bounds().min.x, 0.5);
-        assert_eq!(app.doc.uvs(), &uv);
-        assert_eq!(app.doc.mesh().colors, [[64, 128, 192, 255]; 3]);
+        assert_eq!((app.session.subtools.len(), app.session.active_tool), (3, 2), "{}", app.status);
+        assert_eq!((&*app.session.subtools[1].name, &*app.session.subtools[2].name), ("Left", "Right"));
+        assert_eq!(app.session.subtools[1].bounds.min.x, -1.0);
+        assert_eq!(app.session.doc.bounds().min.x, 0.5);
+        assert_eq!(app.session.doc.uvs(), &uv);
+        assert_eq!(app.session.doc.mesh().colors, [[64, 128, 192, 255]; 3]);
         std::fs::write(&path, b"glTF truncated").unwrap();
         app.import_mesh(&path);
-        assert_eq!((app.subtools.len(), app.active_tool), (3, 2));
+        assert_eq!((app.session.subtools.len(), app.session.active_tool), (3, 2));
         app.import_mesh(&dir.join("Original.ZTL"));
         assert!(app.status.contains("export FBX, OBJ or GoZ"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -13929,30 +13667,30 @@ mod subtool_tests {
     fn mirror_copy_can_merge_down_and_weld_uses_the_selected_axis() {
         let mut app = App::new(8, false, 100_000);
         let source = obj::parse("v 0 1 0 1 0 0\nv 1 1 0\nv 0 2 0\nvt 0.1 0.2\nvt 0.3 0.4\nvt 0.5 0.6\nf 1/1 2/2 3/3").unwrap();
-        app.doc = source.into_doc(100_000);
+        app.session.doc = source.into_doc(100_000);
         app.workspace.mirror_axis = 1;
         app.pending_geo = Some(GeoOp::MirrorCopy);
         app.run_pending_geo();
-        assert_eq!((app.subtools.len(), app.active_tool), (2, 0));
-        let copy = app.subtools[1].parked.as_ref().unwrap().packed.clone().unpack();
+        assert_eq!((app.session.subtools.len(), app.session.active_tool), (2, 0));
+        let copy = app.session.subtools[1].parked.as_ref().unwrap().packed.clone().unpack();
         assert_eq!(copy.bounds().max.y, -1.0);
-        let [a, b, c] = app.doc.uvs()[0];
+        let [a, b, c] = app.session.doc.uvs()[0];
         assert_eq!(copy.uvs(), &[[a, c, b]]);
-        assert_eq!(copy.mesh().colors, app.doc.mesh().colors);
+        assert_eq!(copy.mesh().colors, app.session.doc.mesh().colors);
         app.merge_down();
-        assert_eq!(app.subtools.len(), 1);
-        assert_eq!(app.doc.bounds().min.y, -2.0);
-        assert_eq!(app.doc.mesh().triangle_count(), 2);
+        assert_eq!(app.session.subtools.len(), 1);
+        assert_eq!(app.session.doc.bounds().min.y, -2.0);
+        assert_eq!(app.session.doc.mesh().triangle_count(), 2);
 
         let mut app = App::new(8, false, 100_000);
         app.workspace.mirror_axis = 2;
         app.pending_geo = Some(GeoOp::MirrorWeld);
         app.run_pending_geo();
-        let mesh = app.doc.mesh();
+        let mesh = app.session.doc.mesh();
         assert!(print::check(&mesh.indices).watertight());
         assert!(mesh.positions.iter().all(|p| mesh.positions.iter().any(|q|
             (*q - Vec3::new(p.x, p.y, -p.z)).length_squared() < 1e-10)));
-        assert!(app.history.can_undo());
+        assert!(app.session.history.can_undo());
     }
 
     #[test]
@@ -13962,22 +13700,22 @@ mod subtool_tests {
         let mut app = App::new(12, false, usize::MAX);
         app.primitive.kind = Primitive::Cube;
         app.append_primitive();
-        let (verts, groups) = (app.doc.mesh().vertex_count(), app.doc.mesh().group_count());
+        let (verts, groups) = (app.session.doc.mesh().vertex_count(), app.session.doc.mesh().group_count());
         app.subtool_path = dir.join("cube.klay").to_string_lossy().into_owned();
         app.export_subtool_obj();
         app.import_path = dir.join("cube.obj").to_string_lossy().into_owned();
         app.import_mesh(Path::new(&app.import_path.clone()));
-        assert_eq!(app.subtools.len(), 3);
-        assert_eq!(app.active_tool, 2);
-        assert_eq!(app.subtools[2].name, "cube");
-        assert_eq!(app.doc.mesh().vertex_count(), verts);
-        assert_eq!(app.doc.mesh().group_count(), groups);
+        assert_eq!(app.session.subtools.len(), 3);
+        assert_eq!(app.session.active_tool, 2);
+        assert_eq!(app.session.subtools[2].name, "cube");
+        assert_eq!(app.session.doc.mesh().vertex_count(), verts);
+        assert_eq!(app.session.doc.mesh().group_count(), groups);
         // Fitted: the largest extent is 2.
-        let b = app.doc.bounds();
+        let b = app.session.doc.bounds();
         assert!(((b.max - b.min).max_element() - 2.0).abs() < 1e-4);
         // A missing file adds nothing.
         app.import_mesh(Path::new("/nonexistent/x.obj"));
-        assert_eq!(app.subtools.len(), 3);
+        assert_eq!(app.session.subtools.len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13991,7 +13729,7 @@ mod subtool_tests {
         app.append_primitive();
         app.workspace.layout.print.scale = 10.0;
         let extent = app.print_extent().unwrap();
-        let tris = app.doc.mesh().triangle_count() + app.subtools[0].parked.as_ref().unwrap().packed.clone().unpack().mesh().triangle_count();
+        let tris = app.session.doc.mesh().triangle_count() + app.session.subtools[0].parked.as_ref().unwrap().packed.clone().unpack().mesh().triangle_count();
         // Export: both subtools in one binary STL, in mm, Z up.
         app.stl_path = dir.join("model.stl").to_string_lossy().into_owned();
         app.export_stl();
@@ -14009,9 +13747,9 @@ mod subtool_tests {
         assert_eq!(report.rows.len(), 2);
         assert!(report.total.watertight() && report.total.triangles == tris);
         assert_eq!(report.stamp, app.print_stamp());
-        app.subtools[0].visible = false;
+        app.session.subtools[0].visible = false;
         assert_ne!(report.stamp, app.print_stamp());
-        app.subtools[0].visible = true;
+        app.session.subtools[0].visible = true;
         // Send: a custom command gets the STL.
         let copied = dir.join("copied.stl");
         app.workspace.layout.print.slicer = print::CUSTOM.into();
@@ -14027,12 +13765,12 @@ mod subtool_tests {
         // Import without Fit: back in Klay's frame at print size, welded and closed.
         app.workspace.import_fit = false;
         app.import_mesh(Path::new(&app.stl_path.clone()));
-        assert_eq!((app.subtools.len(), app.active_tool), (3, 2));
-        assert_eq!(app.subtools[2].name, "model");
-        let b = app.doc.bounds();
+        assert_eq!((app.session.subtools.len(), app.session.active_tool), (3, 2));
+        assert_eq!(app.session.subtools[2].name, "model");
+        let b = app.session.doc.bounds();
         assert!(((b.max - b.min) - extent * 10.0).abs().max_element() < 1e-3);
-        assert!(print::check(&app.doc.mesh().indices).watertight());
-        assert_eq!(app.doc.mesh().triangle_count(), tris);
+        assert!(print::check(&app.session.doc.mesh().indices).watertight());
+        assert_eq!(app.session.doc.mesh().triangle_count(), tris);
         // Without a window the dialogs fall back to the stored paths.
         app.ask_file(file_dialog::Ask::ExportStl);
         assert!(matches!(app.pending_doc, Some(DocOp::ExportStl)));
@@ -14042,7 +13780,7 @@ mod subtool_tests {
         // A broken STL adds nothing.
         std::fs::write(dir.join("bad.stl"), b"solid nothing\nendsolid\n").unwrap();
         app.import_mesh(&dir.join("bad.stl"));
-        assert_eq!(app.subtools.len(), 3);
+        assert_eq!(app.session.subtools.len(), 3);
         assert!(app.status.starts_with("Import failed"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14053,166 +13791,166 @@ mod subtool_tests {
         app.primitive.kind = Primitive::Cube;
         app.append_primitive();
         app.select_subtool(0);
-        let (a, b) = (app.doc.mesh().triangle_count(), {
-            let p = app.subtools[1].parked.as_ref().unwrap().packed.clone().unpack();
+        let (a, b) = (app.session.doc.mesh().triangle_count(), {
+            let p = app.session.subtools[1].parked.as_ref().unwrap().packed.clone().unpack();
             p.mesh().triangle_count()
         });
         // Merge Down: one subtool with both meshes, the cube's six groups after the sphere's.
         app.merge_down();
-        assert_eq!(app.subtools.len(), 1);
-        assert_eq!(app.doc.mesh().triangle_count(), a + b);
-        assert_eq!(app.doc.mesh().group_count(), 7);
+        assert_eq!(app.session.subtools.len(), 1);
+        assert_eq!(app.session.doc.mesh().triangle_count(), a + b);
+        assert_eq!(app.session.doc.mesh().group_count(), 7);
         // Groups Split: seven subtools again, the first one active.
         app.groups_split();
-        assert_eq!(app.subtools.len(), 7);
-        assert_eq!(app.active_tool, 0);
-        assert_eq!(app.doc.mesh().triangle_count(), a);
+        assert_eq!(app.session.subtools.len(), 7);
+        assert_eq!(app.session.active_tool, 0);
+        assert_eq!(app.session.doc.mesh().triangle_count(), a);
         // Split Hidden: hide half the sphere, split it off.
-        let mesh = app.doc.mesh();
+        let mesh = app.session.doc.mesh();
         let hidden: Vec<u8> = (0..mesh.triangle_count()).map(|t| (t % 2) as u8).collect();
         let n = mesh.triangle_count();
-        app.doc.set_hidden(0, hidden);
+        app.session.doc.set_hidden(0, hidden);
         app.split_hidden();
-        assert_eq!(app.subtools.len(), 8);
-        assert_eq!(app.doc.mesh().triangle_count(), n / 2);
-        assert!(app.doc.mesh().hidden.is_empty());
+        assert_eq!(app.session.subtools.len(), 8);
+        assert_eq!(app.session.doc.mesh().triangle_count(), n / 2);
+        assert!(app.session.doc.mesh().hidden.is_empty());
         // Extract: nothing masked does nothing; a mask makes a shell subtool.
         app.extract();
-        assert_eq!(app.subtools.len(), 8);
+        assert_eq!(app.session.subtools.len(), 8);
         app.mask_op(MaskOp::All);
         app.extract();
-        assert_eq!(app.subtools.len(), 9);
-        assert!(app.subtools[1].name.ends_with("extract"));
+        assert_eq!(app.session.subtools.len(), 9);
+        assert!(app.session.subtools[1].name.ends_with("extract"));
         // Subdivided subtools are refused.
-        assert!(app.doc.divide());
+        assert!(app.session.doc.divide());
         app.groups_split();
-        assert_eq!(app.subtools.len(), 9);
+        assert_eq!(app.session.subtools.len(), 9);
     }
 
     #[test]
     fn del_hidden_close_holes_and_mirror_weld_are_one_undo_step_each() {
         let mut app = App::new(12, false, usize::MAX);
-        let tris = app.doc.mesh().triangle_count();
+        let tris = app.session.doc.mesh().triangle_count();
         // Del Hidden: hide the top half, delete it, undo.
-        let mesh = app.doc.mesh();
+        let mesh = app.session.doc.mesh();
         let hidden: Vec<u8> = (0..mesh.triangle_count()).map(|t| {
             let i = 3 * t;
             (mesh.indices[i..i + 3].iter().map(|&v| mesh.positions[v as usize].y).sum::<f32>() > 0.0) as u8
         }).collect();
-        app.doc.set_hidden(0, hidden);
+        app.session.doc.set_hidden(0, hidden);
         app.topology_op("Del Hidden", |m| subtool_ops::part(m, |t| m.visible(t)));
-        let open = app.doc.mesh().triangle_count();
-        assert!(open < tris && app.doc.mesh().hidden.is_empty());
+        let open = app.session.doc.mesh().triangle_count();
+        assert!(open < tris && app.session.doc.mesh().hidden.is_empty());
         // Close Holes caps the cut; the history has both steps.
         app.topology_op("Close Holes", subtool_ops::holes_closed);
-        assert!(app.doc.mesh().triangle_count() > open);
-        assert_eq!(app.history.names().0, ["Del Hidden", "Close Holes"]);
+        assert!(app.session.doc.mesh().triangle_count() > open);
+        assert_eq!(app.session.history.names().0, ["Del Hidden", "Close Holes"]);
         app.history_jump(-2);
-        assert_eq!(app.doc.mesh().triangle_count(), tris);
+        assert_eq!(app.session.doc.mesh().triangle_count(), tris);
         // Mirror And Weld keeps a closed sphere closed; refused with subdivision levels.
         app.topology_op("Mirror And Weld", |mesh| subtool_ops::mirrored_and_welded(mesh, 0));
-        assert!(app.doc.mesh().triangle_count() >= tris);
-        assert!(app.doc.divide());
-        let n = app.history.names().0.len();
+        assert!(app.session.doc.mesh().triangle_count() >= tris);
+        assert!(app.session.doc.divide());
+        let n = app.session.history.names().0.len();
         app.topology_op("Close Holes", subtool_ops::holes_closed);
-        assert_eq!(app.history.names().0.len(), n);
+        assert_eq!(app.session.history.names().0.len(), n);
     }
 
     #[test]
     fn repair_mesh_closes_a_cut_as_one_undo_step() {
         let mut app = App::new(12, false, usize::MAX);
-        let tris = app.doc.mesh().triangle_count();
+        let tris = app.session.doc.mesh().triangle_count();
         // Already closed: nothing to do, no history.
         app.pending_geo = Some(GeoOp::RepairMesh);
         app.run_pending_geo();
-        assert!(app.history.names().0.is_empty());
+        assert!(app.session.history.names().0.is_empty());
         // Cut the top off, then repair: closed again, one step, undoes back.
-        let mesh = app.doc.mesh();
+        let mesh = app.session.doc.mesh();
         let hidden: Vec<u8> = (0..mesh.triangle_count()).map(|t| {
             let i = 3 * t;
             (mesh.indices[i..i + 3].iter().map(|&v| mesh.positions[v as usize].y).sum::<f32>() > 0.0) as u8
         }).collect();
-        app.doc.set_hidden(0, hidden);
+        app.session.doc.set_hidden(0, hidden);
         app.topology_op("Del Hidden", |m| subtool_ops::part(m, |t| m.visible(t)));
-        assert!(!print::check(&app.doc.mesh().indices).watertight());
+        assert!(!print::check(&app.session.doc.mesh().indices).watertight());
         app.pending_geo = Some(GeoOp::RepairMesh);
         app.run_pending_geo();
-        assert!(print::check(&app.doc.mesh().indices).watertight());
-        assert_eq!(app.history.names().0, ["Del Hidden", "Repair Mesh"]);
+        assert!(print::check(&app.session.doc.mesh().indices).watertight());
+        assert_eq!(app.session.history.names().0, ["Del Hidden", "Repair Mesh"]);
         app.history_jump(-2);
-        assert_eq!(app.doc.mesh().triangle_count(), tris);
+        assert_eq!(app.session.doc.mesh().triangle_count(), tris);
         // Refused with subdivision levels.
-        assert!(app.doc.divide());
-        let n = app.history.names().0.len();
+        assert!(app.session.doc.divide());
+        let n = app.session.history.names().0.len();
         app.repair_mesh();
-        assert_eq!(app.history.names().0.len(), n);
+        assert_eq!(app.session.history.names().0.len(), n);
     }
 
     #[test]
     fn shape_deformations_reshape_the_shown_level_and_undo() {
         let mut app = App::new(12, false, usize::MAX);
-        assert!(app.doc.divide());
-        let before = app.doc.mesh().positions.clone();
+        assert!(app.session.doc.divide());
+        let before = app.session.doc.mesh().positions.clone();
         app.deform(Deform::Inflate, 60.0);
-        let after = app.doc.mesh().positions.clone();
+        let after = app.session.doc.mesh().positions.clone();
         let grew = after.iter().map(|p| p.length()).sum::<f32>() > before.iter().map(|p| p.length()).sum::<f32>();
         assert!(grew, "Inflate grows the sphere");
         // One undo step, exact.
-        app.history.undo(&mut app.doc);
-        assert_eq!(app.doc.mesh().positions, before);
-        app.history.redo(&mut app.doc);
-        assert!(app.doc.mesh().positions.iter().zip(&after).all(|(a, b)| a.distance(*b) < 1e-6));
+        app.session.history.undo(&mut app.session.doc);
+        assert_eq!(app.session.doc.mesh().positions, before);
+        app.session.history.redo(&mut app.session.doc);
+        assert!(app.session.doc.mesh().positions.iter().zip(&after).all(|(a, b)| a.distance(*b) < 1e-6));
     }
 
     #[test]
     fn subtools_park_light_and_come_back_with_their_history() {
         let mut app = App::new(16, false, usize::MAX);
-        assert!(app.doc.divide());
-        app.history.push(UndoStep::Divide(None));
+        assert!(app.session.doc.divide());
+        app.session.history.push(UndoStep::Divide(None));
         app.deform(Deform::OffsetX, -50.0);
-        let shown = app.doc.mesh().positions.clone();
-        let stack = app.doc.bytes();
+        let shown = app.session.doc.mesh().positions.clone();
+        let stack = app.session.doc.bytes();
 
         app.append_primitive();
-        assert_eq!(app.subtools.len(), 2);
-        assert_eq!(app.active_tool, 1);
-        assert_eq!(app.doc.top(), 0, "the appended sphere starts undivided");
-        let parked = app.subtools[0].parked.as_ref().expect("first subtool is parked");
+        assert_eq!(app.session.subtools.len(), 2);
+        assert_eq!(app.session.active_tool, 1);
+        assert_eq!(app.session.doc.top(), 0, "the appended sphere starts undivided");
+        let parked = app.session.subtools[0].parked.as_ref().expect("first subtool is parked");
         assert!(parked.packed.bytes() * 5 < stack, "parked {} vs stack {stack}", parked.packed.bytes());
         // The new sphere sits to the right of the first one, not inside it.
-        assert!(app.doc.bounds().min.x > app.subtools[0].bounds.max.x);
+        assert!(app.session.doc.bounds().min.x > app.session.subtools[0].bounds.max.x);
 
         app.select_subtool(0);
-        assert_eq!(app.active_tool, 0);
-        assert!(app.subtools[1].parked.is_some());
-        assert_eq!(app.doc.active(), 1, "the shown level comes back");
-        assert!(worst(&app.doc.mesh().positions, &shown) < 1e-5);
+        assert_eq!(app.session.active_tool, 0);
+        assert!(app.session.subtools[1].parked.is_some());
+        assert_eq!(app.session.doc.active(), 1, "the shown level comes back");
+        assert!(worst(&app.session.doc.mesh().positions, &shown) < 1e-5);
 
         // The undo list came back with it: undo the offset, then the divide.
-        assert!(app.history.can_undo());
-        app.history.undo(&mut app.doc);
-        let centre = (app.doc.bounds().min + app.doc.bounds().max) * 0.5;
+        assert!(app.session.history.can_undo());
+        app.session.history.undo(&mut app.session.doc);
+        let centre = (app.session.doc.bounds().min + app.session.doc.bounds().max) * 0.5;
         assert!(centre.length() < 1e-3, "offset undone, centre at {centre:?}");
-        app.history.undo(&mut app.doc);
-        assert_eq!(app.doc.top(), 0);
+        app.session.history.undo(&mut app.session.doc);
+        assert_eq!(app.session.doc.top(), 0);
 
         app.duplicate_subtool();
-        assert_eq!(app.subtools.len(), 3);
-        assert!(app.subtools[1].parked.is_some());
-        assert_eq!(app.subtools[1].name, "Sphere 1 copy");
+        assert_eq!(app.session.subtools.len(), 3);
+        assert!(app.session.subtools[1].parked.is_some());
+        assert_eq!(app.session.subtools[1].name, "Sphere 1 copy");
         app.delete_subtool();
-        assert_eq!(app.subtools.len(), 2);
-        assert_eq!(app.subtools[app.active_tool].name, "Sphere 1 copy");
-        assert!(app.subtools.iter().filter(|t| t.parked.is_none()).count() == 1);
+        assert_eq!(app.session.subtools.len(), 2);
+        assert_eq!(app.session.subtools[app.session.active_tool].name, "Sphere 1 copy");
+        assert!(app.session.subtools.iter().filter(|t| t.parked.is_none()).count() == 1);
 
         app.move_subtool(1);
-        assert_eq!(app.active_tool, 1);
-        assert_eq!(app.subtools[1].name, "Sphere 1 copy");
+        assert_eq!(app.session.active_tool, 1);
+        assert_eq!(app.session.subtools[1].name, "Sphere 1 copy");
         app.toggle_subtool(0);
-        assert!(!app.subtools[0].visible);
+        assert!(!app.session.subtools[0].visible);
         assert!(app.drawn_parked().is_empty());
         app.toggle_subtool(1);
-        assert!(app.subtools[1].visible, "the active subtool cannot be hidden");
+        assert!(app.session.subtools[1].visible, "the active subtool cannot be hidden");
     }
 
     #[test]
@@ -14221,23 +13959,23 @@ mod subtool_tests {
             let mut app = App::new(8, false, usize::MAX);
             app.primitive.kind = kind;
             app.primitive.set_current(kind.default_segments());
-            let first = app.doc.bounds();
+            let first = app.session.doc.bounds();
             app.append_primitive();
-            assert_eq!(app.subtools.len(), 2);
-            assert_eq!(app.active_tool, 1);
-            assert_eq!(app.subtools[1].name, format!("{} 2", kind.short()));
-            assert_eq!(app.doc.mesh().vertex_count(), kind.vertex_count(kind.default_segments()));
-            assert_eq!(app.doc.top(), 0, "an appended primitive starts undivided");
+            assert_eq!(app.session.subtools.len(), 2);
+            assert_eq!(app.session.active_tool, 1);
+            assert_eq!(app.session.subtools[1].name, format!("{} 2", kind.short()));
+            assert_eq!(app.session.doc.mesh().vertex_count(), kind.vertex_count(kind.default_segments()));
+            assert_eq!(app.session.doc.top(), 0, "an appended primitive starts undivided");
             // Cube: a polygroup per face; Cylinder: the wall and each cap; the rest: one.
             let groups = match kind {
                 Primitive::Cube => 6,
                 Primitive::Cylinder => 3,
                 _ => 1,
             };
-            assert_eq!(app.doc.mesh().group_count(), groups, "{kind:?} appended");
+            assert_eq!(app.session.doc.mesh().group_count(), groups, "{kind:?} appended");
             // Beside the model like the old sphere append: to its right with a gap of a
             // quarter of its size, centred on the model in Y and Z, half the size.
-            let b = app.doc.bounds();
+            let b = app.session.doc.bounds();
             let gap = b.min.x - first.max.x;
             assert!((gap - 0.125).abs() < 1e-3, "{kind:?} gap {gap}");
             let (c, fc) = ((b.min + b.max) * 0.5, (first.min + first.max) * 0.5);
@@ -14245,28 +13983,28 @@ mod subtool_tests {
             assert!(((b.max - b.min).max_element() - 1.0).abs() < 1e-3, "{kind:?} is half size");
             // It divides like any subtool, keeping its polygroups.
             app.divide();
-            assert_eq!(app.doc.top(), 1);
-            assert_eq!(app.doc.mesh().group_count(), groups, "{kind:?} divided");
+            assert_eq!(app.session.doc.top(), 1);
+            assert_eq!(app.session.doc.mesh().group_count(), groups, "{kind:?} divided");
 
             // Rebuild keeps the place and size, renames an automatic name, keeps a chosen one.
             app.primitive.kind = Primitive::Sphere;
             app.rebuild();
-            let r = app.doc.bounds();
-            assert_eq!(app.doc.top(), 0);
-            assert_eq!(app.subtools[1].name, "Sphere 2");
-            assert_eq!(app.doc.mesh().group_count(), 1, "a rebuilt Sphere is one polygroup");
+            let r = app.session.doc.bounds();
+            assert_eq!(app.session.doc.top(), 0);
+            assert_eq!(app.session.subtools[1].name, "Sphere 2");
+            assert_eq!(app.session.doc.mesh().group_count(), 1, "a rebuilt Sphere is one polygroup");
             assert!((((r.min + r.max) * 0.5) - c).length() < 1e-3, "{kind:?} rebuilt in place");
-            app.subtools[1].name = "Head".into();
+            app.session.subtools[1].name = "Head".into();
             app.rebuild();
-            assert_eq!(app.subtools[1].name, "Head");
+            assert_eq!(app.session.subtools[1].name, "Head");
 
             app.primitive.kind = kind;
             app.new_project();
-            assert_eq!(app.subtools.len(), 1);
-            assert_eq!(app.doc.mesh().vertex_count(), kind.vertex_count(kind.default_segments()));
-            assert!(app.subtools[0].name.starts_with(kind.short()));
-            assert_eq!(app.doc.mesh().group_count(), groups, "{kind:?} new project");
-            let b = app.doc.bounds();
+            assert_eq!(app.session.subtools.len(), 1);
+            assert_eq!(app.session.doc.mesh().vertex_count(), kind.vertex_count(kind.default_segments()));
+            assert!(app.session.subtools[0].name.starts_with(kind.short()));
+            assert_eq!(app.session.doc.mesh().group_count(), groups, "{kind:?} new project");
+            let b = app.session.doc.bounds();
             assert!(((b.max - b.min).max_element() - 2.0).abs() < 1e-3, "{kind:?} new project size");
         }
     }
@@ -14274,8 +14012,8 @@ mod subtool_tests {
     #[test]
     fn the_default_start_is_a_4k_sphere_and_segments_400_the_old_one() {
         let app = App::with_primitive(primitive::Settings::default(), false, usize::MAX);
-        assert_eq!(app.doc.mesh().vertex_count(), 4058);
-        assert_eq!(app.subtools[0].name, "Sphere 1");
+        assert_eq!(app.session.doc.mesh().vertex_count(), 4058);
+        assert_eq!(app.session.subtools[0].name, "Sphere 1");
         let mut dense = primitive::Settings::default();
         dense.set_current(Primitive::Sphere.dense_segments());
         assert_eq!(dense.vertex_count(), 960_002);
@@ -14294,13 +14032,13 @@ mod subtool_tests {
 
         let mut app = App::new(12, false, usize::MAX);
         app.primitive.set_current(8);
-        assert!(app.doc.divide());
-        app.history.push(UndoStep::Divide(None));
+        assert!(app.session.doc.divide());
+        app.session.history.push(UndoStep::Divide(None));
         app.deform(Deform::Size, 40.0);
         app.append_primitive();
         app.toggle_subtool(0);
         app.toggle_subtool(0);
-        app.subtools[1].name = "Eye".to_string();
+        app.session.subtools[1].name = "Eye".to_string();
         let before = app.project_bytes();
         app.project_path = project.to_string_lossy().to_string();
         app.save_project();
@@ -14310,9 +14048,9 @@ mod subtool_tests {
         let path = app.project_path.clone();
         other.open_project(&path);
         assert!(other.status.starts_with("Opened"), "{}", other.status);
-        assert_eq!(other.subtools.len(), 2);
-        assert_eq!(other.subtools[1].name, "Eye");
-        assert_eq!(other.active_tool, 1);
+        assert_eq!(other.session.subtools.len(), 2);
+        assert_eq!(other.session.subtools[1].name, "Eye");
+        assert_eq!(other.session.active_tool, 1);
         assert_eq!(other.project_bytes(), before, "the model came back byte for byte");
 
         // A damaged file is refused and the open model stays as it was.
@@ -14330,8 +14068,8 @@ mod subtool_tests {
         let objects: Vec<&str> = text.lines().filter(|l| l.starts_with("o ")).collect();
         assert_eq!(objects, ["o Sphere 1", "o Eye"]);
         let verts = text.lines().filter(|l| l.starts_with("v ")).count();
-        let first = other.subtools[0].parked.as_ref().unwrap().packed.counts()[1];
-        assert_eq!(verts, first + other.doc.mesh().vertex_count());
+        let first = other.session.subtools[0].parked.as_ref().unwrap().packed.counts()[1];
+        assert_eq!(verts, first + other.session.doc.mesh().vertex_count());
         let max_index = text
             .lines()
             .filter(|l| l.starts_with("f "))
@@ -14354,16 +14092,16 @@ mod subtool_tests {
     #[test]
     fn ctrl_shift_gestures_hide_isolate_show_and_invert_like_zbrush() {
         let mut app = App::new(24, false, usize::MAX);
-        assert!(app.doc.divide());
-        app.history.push(UndoStep::Divide(None));
-        let total = app.doc.mesh().triangle_count();
+        assert!(app.session.doc.divide());
+        app.session.history.push(UndoStep::Divide(None));
+        let total = app.session.doc.mesh().triangle_count();
         let centre = app.viewport() * 0.5;
         // The sphere covers the middle of the canvas; the corner is background.
         let corner = Vec2::new(8.0, 8.0);
 
         // Ctrl + Shift + drag a rectangle: what is inside stays, the rest is hidden.
         drag(&mut app, ctrl_shift(), centre - Vec2::splat(80.0), centre + Vec2::splat(80.0));
-        let kept = total - app.doc.mesh().hidden_count();
+        let kept = total - app.session.doc.mesh().hidden_count();
         assert!(kept > 0 && kept < total / 4, "kept {kept} of {total}");
         assert!(app.workspace.select_rect.is_none(), "the rectangle is gone after release");
         // Hidden triangles cannot be hit: off-centre the ray finds nothing to sculpt.
@@ -14371,13 +14109,13 @@ mod subtool_tests {
         let (o, d) = app.cursor_ray();
         assert!(app.mesh().raycast(o, d).is_none());
         // The level below follows: its triangles are hidden where all children are.
-        assert!(app.doc.level_mesh(0).hidden_count() > 0);
+        assert!(app.session.doc.level_mesh(0).hidden_count() > 0);
 
         // A brush stroke over the border only moves vertices that touch a visible triangle.
-        let before = app.doc.mesh().positions.clone();
-        app.brush = Brush { kind: BrushKind::Draw, radius: 0.8, strength: 1.0, ..Brush::default() };
+        let before = app.session.doc.mesh().positions.clone();
+        app.session.brush = Brush { kind: BrushKind::Draw, radius: 0.8, strength: 1.0, ..Brush::default() };
         drag(&mut app, ModifiersState::empty(), centre, centre + Vec2::new(30.0, 0.0));
-        let mesh = app.doc.mesh();
+        let mesh = app.session.doc.mesh();
         let moved: Vec<usize> = (0..before.len()).filter(|&v| mesh.positions[v] != before[v]).collect();
         assert!(!moved.is_empty());
         assert!(moved.iter().all(|&v| mesh.shown[v] != 0), "a hidden vertex moved");
@@ -14387,27 +14125,27 @@ mod subtool_tests {
         app.on_key(KeyCode::KeyW);
         app.run_pending_vis();
         app.modifiers = ModifiersState::empty();
-        assert_eq!(app.doc.mesh().group_count(), 2);
-        assert_eq!(app.doc.level_mesh(0).group_count(), 2, "groups reach the base");
+        assert_eq!(app.session.doc.mesh().group_count(), 2);
+        assert_eq!(app.session.doc.level_mesh(0).group_count(), 2, "groups reach the base");
 
         // Ctrl + Shift + click on the background: show everything.
         drag(&mut app, ctrl_shift(), corner, corner);
-        assert_eq!(app.doc.mesh().hidden_count(), 0);
-        assert!(app.doc.mesh().hidden.is_empty() && app.doc.mesh().shown.is_empty());
+        assert_eq!(app.session.doc.mesh().hidden_count(), 0);
+        assert!(app.session.doc.mesh().hidden.is_empty() && app.session.doc.mesh().shown.is_empty());
 
         // Ctrl + Shift + click on the new group: only it stays.
         drag(&mut app, ctrl_shift(), centre, centre);
-        assert_eq!(total - app.doc.mesh().hidden_count(), kept);
+        assert_eq!(total - app.session.doc.mesh().hidden_count(), kept);
         // Ctrl + Shift + Alt + click on it would hide everything: refused.
         drag(&mut app, ctrl_shift() | ModifiersState::ALT, centre, centre);
-        assert_eq!(total - app.doc.mesh().hidden_count(), kept);
+        assert_eq!(total - app.session.doc.mesh().hidden_count(), kept);
         // Ctrl + Shift + drag on the background around nothing: inverted.
         drag(&mut app, ctrl_shift(), corner, corner + Vec2::splat(30.0));
-        assert_eq!(app.doc.mesh().hidden_count(), kept);
+        assert_eq!(app.session.doc.mesh().hidden_count(), kept);
         // Show all, then Alt + drag (red rectangle) hides what it covers.
         drag(&mut app, ctrl_shift(), corner, corner);
         drag(&mut app, ctrl_shift() | ModifiersState::ALT, centre - Vec2::splat(80.0), centre + Vec2::splat(80.0));
-        let hid = app.doc.mesh().hidden_count();
+        let hid = app.session.doc.mesh().hidden_count();
         // The stroke moved a few triangle centres in or out of the rectangle since.
         assert!(hid.abs_diff(kept) * 20 < kept, "hid {hid}, kept {kept} before");
 
@@ -14420,15 +14158,15 @@ mod subtool_tests {
         let bytes = app.project_bytes();
         let project = project::read_from(&bytes[..], bytes.len() as u64).unwrap();
         let back = project.tools.into_iter().next().unwrap().packed.try_unpack().unwrap();
-        assert_eq!(back.marks(), app.doc.marks());
+        assert_eq!(back.marks(), app.session.doc.marks());
 
         // Undo every step, back to one group and nothing hidden; the divide stays.
-        while app.doc.mesh().hidden_count() > 0 || app.doc.mesh().group_count() > 1 {
-            assert!(app.history.can_undo());
-            app.history.undo(&mut app.doc);
+        while app.session.doc.mesh().hidden_count() > 0 || app.session.doc.mesh().group_count() > 1 {
+            assert!(app.session.history.can_undo());
+            app.session.history.undo(&mut app.session.doc);
         }
-        assert_eq!(app.doc.top(), 1);
-        assert!(app.doc.marks().iter().all(|m| m.groups.lens.is_empty() && m.hidden.is_empty()));
+        assert_eq!(app.session.doc.top(), 1);
+        assert!(app.session.doc.marks().iter().all(|m| m.groups.lens.is_empty() && m.hidden.is_empty()));
     }
 
     #[test]
@@ -14436,14 +14174,14 @@ mod subtool_tests {
         let mut app = App::new(16, false, usize::MAX);
         app.jobs_wait = true;
         app.wedge.resolution = 48;
-        let original = app.doc.mesh().positions.clone();
+        let original = app.session.doc.mesh().positions.clone();
         let corner = Vec2::new(8.0, 8.0);
 
         // Ctrl + drag on the background only clears the mask while Wedge is off (it never
         // rotates).
         let yaw = app.camera.yaw;
         drag(&mut app, ModifiersState::CONTROL, corner, corner + Vec2::splat(60.0));
-        assert_eq!(app.doc.mesh().positions, original);
+        assert_eq!(app.session.doc.mesh().positions, original);
         assert_eq!(app.camera.yaw, yaw);
         // With no mask to clear, it says how to remesh with it.
         assert!(app.workspace.pending_notice.take().is_some_and(|n| n.contains("Remesh is on")));
@@ -14457,49 +14195,49 @@ mod subtool_tests {
         // Wedge on: an even, closed mesh replaces the sphere.
         app.pending_geo = Some(GeoOp::WedgeToggle);
         app.run_pending_geo();
-        assert!(app.subtools[0].wedge);
-        let first = app.doc.mesh().vertex_count();
+        assert!(app.session.subtools[0].wedge);
+        let first = app.session.doc.mesh().vertex_count();
         assert!(first > 5 * original.len(), "{first} vertices");
-        assert!(wedge::closed(app.doc.mesh()));
-        assert_eq!(app.doc.mesh().group_count(), 2, "polygroups carried over");
-        assert_eq!(app.doc.mesh().hidden_count(), 0);
+        assert!(wedge::closed(app.session.doc.mesh()));
+        assert_eq!(app.session.doc.mesh().group_count(), 2, "polygroups carried over");
+        assert_eq!(app.session.doc.mesh().hidden_count(), 0);
 
         // Ctrl + drag on the background re-wedges at the current resolution.
         app.wedge.resolution = 64;
         drag(&mut app, ModifiersState::CONTROL, corner, corner + Vec2::splat(60.0));
-        let second = app.doc.mesh().vertex_count();
+        let second = app.session.doc.mesh().vertex_count();
         assert!(second > first, "{second} after {first}");
         // A Ctrl click on the background inverts the mask (ZBrush), it does not re-wedge.
         drag(&mut app, ModifiersState::CONTROL, corner, corner);
-        assert_eq!(app.doc.mesh().vertex_count(), second);
-        assert!(app.doc.mesh().mask.iter().all(|&m| m == 255));
+        assert_eq!(app.session.doc.mesh().vertex_count(), second);
+        assert!(app.session.doc.mesh().mask.iter().all(|&m| m == 255));
         // With a mask, Ctrl + drag on the background still re-wedges; the new surface starts
         // without a mask, and undo brings the masked one back.
         app.wedge.resolution = 56;
         drag(&mut app, ModifiersState::CONTROL, corner, corner + Vec2::splat(60.0));
-        let third = app.doc.mesh().vertex_count();
-        assert!(third != second && app.doc.mesh().mask.is_empty());
-        app.history.undo(&mut app.doc);
-        assert_eq!(app.doc.mesh().vertex_count(), second);
-        assert!(app.doc.mesh().mask.iter().all(|&m| m == 255), "the mask came back");
-        app.history.undo(&mut app.doc);
-        assert!(app.doc.mesh().mask.iter().all(|&m| m == 0));
+        let third = app.session.doc.mesh().vertex_count();
+        assert!(third != second && app.session.doc.mesh().mask.is_empty());
+        app.session.history.undo(&mut app.session.doc);
+        assert_eq!(app.session.doc.mesh().vertex_count(), second);
+        assert!(app.session.doc.mesh().mask.iter().all(|&m| m == 255), "the mask came back");
+        app.session.history.undo(&mut app.session.doc);
+        assert!(app.session.doc.mesh().mask.iter().all(|&m| m == 0));
 
         // Undo twice more: the sphere exactly as it was, with its groups.
-        app.history.undo(&mut app.doc);
-        assert_eq!(app.doc.mesh().vertex_count(), first);
-        app.history.undo(&mut app.doc);
-        assert_eq!(app.doc.mesh().positions, original);
-        assert_eq!(app.doc.mesh().group_count(), 2);
-        app.history.redo(&mut app.doc);
-        assert_eq!(app.doc.mesh().vertex_count(), first);
+        app.session.history.undo(&mut app.session.doc);
+        assert_eq!(app.session.doc.mesh().vertex_count(), first);
+        app.session.history.undo(&mut app.session.doc);
+        assert_eq!(app.session.doc.mesh().positions, original);
+        assert_eq!(app.session.doc.mesh().group_count(), 2);
+        app.session.history.redo(&mut app.session.doc);
+        assert_eq!(app.session.doc.mesh().vertex_count(), first);
 
         // Wedge off: Ctrl + drag is inert again.
         app.pending_geo = Some(GeoOp::WedgeToggle);
         app.run_pending_geo();
-        assert!(!app.subtools[0].wedge);
+        assert!(!app.session.subtools[0].wedge);
         drag(&mut app, ModifiersState::CONTROL, corner, corner + Vec2::splat(60.0));
-        assert_eq!(app.doc.mesh().vertex_count(), first);
+        assert_eq!(app.session.doc.mesh().vertex_count(), first);
     }
 
     #[test]
@@ -14507,39 +14245,39 @@ mod subtool_tests {
         let mut app = App::new(12, false, usize::MAX);
         app.jobs_wait = true;
         app.wedge.resolution = 40;
-        assert!(app.doc.divide());
-        app.history.push(UndoStep::Divide(None));
-        let shown = app.doc.mesh().positions.clone();
+        assert!(app.session.doc.divide());
+        app.session.history.push(UndoStep::Divide(None));
+        let shown = app.session.doc.mesh().positions.clone();
         app.pending_geo = Some(GeoOp::WedgeToggle);
         app.run_pending_geo();
-        assert!(!app.subtools[0].wedge, "refused with subdivision levels");
+        assert!(!app.session.subtools[0].wedge, "refused with subdivision levels");
         assert!(app.status.contains("subdivision levels"), "{}", app.status);
 
         // Del Lower: the shown level becomes the base, sculpting and all.
         app.pending_geo = Some(GeoOp::DelLower);
         app.run_pending_geo();
-        assert_eq!(app.doc.count(), 1);
-        assert_eq!(app.doc.mesh().positions, shown);
-        assert!(!app.history.can_undo(), "Del Lower clears the undo list");
+        assert_eq!(app.session.doc.count(), 1);
+        assert_eq!(app.session.doc.mesh().positions, shown);
+        assert!(!app.session.history.can_undo(), "Del Lower clears the undo list");
         app.pending_geo = Some(GeoOp::WedgeToggle);
         app.run_pending_geo();
-        assert!(app.subtools[0].wedge);
+        assert!(app.session.subtools[0].wedge);
 
         // Del Higher drops the levels above the shown one.
-        assert!(app.doc.divide() && app.doc.divide());
+        assert!(app.session.doc.divide() && app.session.doc.divide());
         app.set_level(0);
         app.pending_geo = Some(GeoOp::DelHigher);
         app.run_pending_geo();
-        assert_eq!(app.doc.count(), 1);
+        assert_eq!(app.session.doc.count(), 1);
 
         // An open surface (Plane3D) is refused.
         app.primitive.kind = Primitive::Plane;
         app.primitive.set_current(16);
         app.rebuild();
-        app.subtools[0].wedge = false;
+        app.session.subtools[0].wedge = false;
         app.pending_geo = Some(GeoOp::WedgeToggle);
         app.run_pending_geo();
-        assert!(!app.subtools[0].wedge);
+        assert!(!app.session.subtools[0].wedge);
         assert!(app.status.contains("closed"), "{}", app.status);
     }
 }
@@ -14564,7 +14302,7 @@ mod transpose_tests {
     }
 
     fn centre(app: &App) -> Vec3 {
-        let b = app.doc.bounds();
+        let b = app.session.doc.bounds();
         (b.min + b.max) * 0.5
     }
 
@@ -14610,7 +14348,7 @@ mod transpose_tests {
         app.workspace.gizmo = true;
         app.modifiers = ModifiersState::SHIFT;
         let place = gizmo::Place { centre: Vec3::ZERO, rotation: glam::Quat::from_rotation_z(0.2) };
-        app.gizmo_place = Some((app.subtools[0].id, place));
+        app.gizmo_place = Some((app.session.subtools[0].id, place));
         let press = app.project(place.centre) + Vec2::X * gizmo::FREE_RING;
         app.cursor_moved(press, false);
         app.left_press(false, false);
@@ -14632,15 +14370,15 @@ mod transpose_tests {
         parked.transform(&shift);
         let low = parked.bounds().min.y;
         let tool = app.parked_subtool("Lower".to_string(), true, parked);
-        app.subtools.push(tool);
+        app.session.subtools.push(tool);
         assert_eq!(app.floor_y(&Affine::IDENTITY), low);
         app.workspace.solo = true;
-        assert_eq!(app.floor_y(&Affine::IDENTITY), app.doc.bounds().min.y);
+        assert_eq!(app.floor_y(&Affine::IDENTITY), app.session.doc.bounds().min.y);
 
         let mesh = app.mesh();
         let hidden = mesh.indices.chunks_exact(3)
             .map(|tri| tri.iter().any(|&v| mesh.positions[v as usize].y < 0.0) as u8).collect();
-        app.doc.set_hidden(0, hidden);
+        app.session.doc.set_hidden(0, hidden);
         let initial = app.mesh().visible_bounds().min.y;
         assert!(initial >= 0.0);
         assert_eq!(app.floor_y(&Affine::IDENTITY), initial);
@@ -14665,7 +14403,7 @@ mod transpose_tests {
         let mut other = Multires::new(app.mesh().clone(), usize::MAX);
         other.transform(&Affine::translation(left));
         let tool = app.parked_subtool("Left".to_string(), true, other);
-        app.subtools.push(tool);
+        app.session.subtools.push(tool);
         app.apply_transform(Affine::translation(right));
         app.merge_down();
         app.workspace.symmetry = true;
@@ -14675,7 +14413,7 @@ mod transpose_tests {
         app.camera.pitch = 0.0;
         app.camera.distance = 7.0;
         app.camera.aspect = 1.6;
-        app.brush.radius = 0.35;
+        app.session.brush.radius = 0.35;
         let start = app.project(right + Vec3::Z);
         let before = app.mesh().positions.clone();
         drag(&mut app, start, start + Vec2::Y * 30.0);
@@ -14688,7 +14426,7 @@ mod transpose_tests {
     fn scale_middle_circle_squashes_along_the_line() {
         let mut app = App::new(24, false, usize::MAX);
         app.camera.aspect = 1.6;
-        let start = app.doc.mesh().positions.clone();
+        let start = app.session.doc.mesh().positions.clone();
         app.on_key(KeyCode::KeyE);
         // A vertical line down the front of the sphere, then its middle circle dragged left.
         let top = app.project(Vec3::new(0.0, 0.5, 0.9));
@@ -14698,7 +14436,7 @@ mod transpose_tests {
         let axis = (line.end - line.start).normalize();
         let across = axis.cross(app.camera.forward()).normalize();
         let extent = |app: &App, d: Vec3| {
-            let ts = app.doc.mesh().positions.iter().map(|p| p.dot(d));
+            let ts = app.session.doc.mesh().positions.iter().map(|p| p.dot(d));
             let (lo, hi) = ts.fold((f32::MAX, f32::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
             hi - lo
         };
@@ -14708,7 +14446,7 @@ mod transpose_tests {
         assert!((extent(&app, axis) / along0 - 0.5).abs() < 0.01, "{} vs {along0}", extent(&app, axis));
         assert!((extent(&app, across) / across0 - 1.0).abs() < 1e-3);
         app.history_jump(-1);
-        assert!(worst(&app.doc.mesh().positions, &start) < 1e-4);
+        assert!(worst(&app.session.doc.mesh().positions, &start) < 1e-4);
     }
 
 
@@ -14716,14 +14454,14 @@ mod transpose_tests {
     fn transpose_moves_scales_rotates_and_undoes() {
         let mut app = App::new(24, false, usize::MAX);
         app.camera.aspect = 1.6;
-        assert!(app.doc.divide());
-        app.history.push(UndoStep::Divide(None));
+        assert!(app.session.doc.divide());
+        app.session.history.push(UndoStep::Divide(None));
         // A stroke at level 1, so the stack carries offsets that have to turn with it.
         let c = app.project(Vec3::ZERO);
-        let plain = app.doc.mesh().positions.clone();
+        let plain = app.session.doc.mesh().positions.clone();
         drag(&mut app, c, c + Vec2::new(40.0, 20.0));
-        assert!(worst(&app.doc.mesh().positions, &plain) > 1e-3, "the stroke sculpted");
-        let original = app.doc.mesh().positions.clone();
+        assert!(worst(&app.session.doc.mesh().positions, &plain) > 1e-3, "the stroke sculpted");
+        let original = app.session.doc.mesh().positions.clone();
 
         // W: a drag on the model draws the line and leaves the model alone.
         app.on_key(KeyCode::KeyW);
@@ -14731,7 +14469,7 @@ mod transpose_tests {
         let line = app.action_line.expect("a line was drawn");
         assert!((app.project(line.start) - c).length() < 0.5);
         assert!((app.project(line.end) - (c + Vec2::new(200.0, 0.0))).length() < 0.5);
-        assert_eq!(app.doc.mesh().positions, original);
+        assert_eq!(app.session.doc.mesh().positions, original);
 
         // Middle circle: during the drag only the preview map changes; release applies it.
         let mid = app.project(line.mid());
@@ -14741,21 +14479,21 @@ mod transpose_tests {
         app.cursor_moved(target, false);
         let map = app.preview_map();
         assert!(map.is_translation() && !map.is_identity());
-        assert_eq!(app.doc.mesh().positions, original, "nothing moves on the CPU mid-drag");
+        assert_eq!(app.session.doc.mesh().positions, original, "nothing moves on the CPU mid-drag");
         let c0 = centre(&app);
         app.left_release();
         assert!(app.preview_map().is_identity());
         assert!((centre(&app) - (c0 + map.translate)).length() < 1e-4);
         assert!((app.project(app.action_line.unwrap().mid()) - target).length() < 0.5);
-        let moved = app.doc.mesh().positions.clone();
+        let moved = app.session.doc.mesh().positions.clone();
 
         // E: end circle out to twice its distance from the start doubles the size.
         app.on_key(KeyCode::KeyE);
         let line = app.action_line.unwrap();
         let (s, e) = (app.project(line.start), app.project(line.end));
-        let size0 = app.doc.bounds().max - app.doc.bounds().min;
+        let size0 = app.session.doc.bounds().max - app.session.doc.bounds().min;
         drag(&mut app, e, s + (e - s) * 2.0);
-        let size1 = app.doc.bounds().max - app.doc.bounds().min;
+        let size1 = app.session.doc.bounds().max - app.session.doc.bounds().min;
         assert!((size1 / size0 - Vec3::splat(2.0)).abs().max_element() < 1e-3, "{size1} vs {size0}");
         // The pivot (line start) stays put.
         assert!((app.action_line.unwrap().start - line.start).length() < 1e-5);
@@ -14764,7 +14502,7 @@ mod transpose_tests {
         app.on_key(KeyCode::KeyR);
         let line = app.action_line.unwrap();
         let (s, e) = (app.project(line.start), app.project(line.end));
-        let before = app.doc.mesh().positions.clone();
+        let before = app.session.doc.mesh().positions.clone();
         app.cursor_moved(e, false);
         app.left_press(false, false);
         for k in 1..=8 {
@@ -14775,25 +14513,25 @@ mod transpose_tests {
         app.left_release();
         assert!((map.rotation.to_axis_angle().1.to_degrees() - 90.0).abs() < 0.5);
         let pivot = line.start;
-        for (p, q) in before.iter().zip(&app.doc.mesh().positions).step_by(97) {
+        for (p, q) in before.iter().zip(&app.session.doc.mesh().positions).step_by(97) {
             assert!(((*p - pivot).length() - (*q - pivot).length()).abs() < 1e-4, "rigid about the pivot");
         }
-        let rotated = app.doc.mesh().positions.clone();
+        let rotated = app.session.doc.mesh().positions.clone();
 
         // Undo the three transforms, redo them.
         for _ in 0..3 {
-            app.history.undo(&mut app.doc);
+            app.session.history.undo(&mut app.session.doc);
         }
-        assert!(worst(&app.doc.mesh().positions, &original) < 1e-4);
-        app.history.redo(&mut app.doc);
-        assert!(worst(&app.doc.mesh().positions, &moved) < 1e-4);
-        app.history.redo(&mut app.doc);
-        app.history.redo(&mut app.doc);
-        assert!(worst(&app.doc.mesh().positions, &rotated) < 1e-4);
+        assert!(worst(&app.session.doc.mesh().positions, &original) < 1e-4);
+        app.session.history.redo(&mut app.session.doc);
+        assert!(worst(&app.session.doc.mesh().positions, &moved) < 1e-4);
+        app.session.history.redo(&mut app.session.doc);
+        app.session.history.redo(&mut app.session.doc);
+        assert!(worst(&app.session.doc.mesh().positions, &rotated) < 1e-4);
         // Lower levels followed: level 0 under the same maps subdivides to the shown level.
         app.set_level(0);
         app.set_level(1);
-        assert!(worst(&app.doc.mesh().positions, &rotated) < 1e-4);
+        assert!(worst(&app.session.doc.mesh().positions, &rotated) < 1e-4);
     }
 
     #[test]
@@ -14813,7 +14551,7 @@ mod transpose_tests {
         // Ctrl stays reserved for masking: no line, no stroke.
         app.modifiers = ModifiersState::CONTROL;
         drag(&mut app, c, c + Vec2::new(100.0, 0.0));
-        assert!(app.action_line.is_none() && !app.history.can_undo());
+        assert!(app.action_line.is_none() && !app.session.history.can_undo());
         app.modifiers = ModifiersState::empty();
         // The line's ring moves an end without touching the model.
         drag(&mut app, c, c + Vec2::new(100.0, 0.0));
@@ -14823,11 +14561,11 @@ mod transpose_tests {
         let moved = app.action_line.unwrap();
         assert_eq!(moved.start, line.start);
         assert!((app.project(moved.end) - app.project(line.end) - Vec2::new(0.0, 50.0)).length() < 0.5);
-        assert!(!app.history.can_undo(), "moving the line is not an edit");
+        assert!(!app.session.history.can_undo(), "moving the line is not an edit");
         // Back in Draw mode the same drag sculpts.
         app.on_key(KeyCode::KeyQ);
         drag(&mut app, c, c + Vec2::new(30.0, 0.0));
-        assert!(app.history.can_undo());
+        assert!(app.session.history.can_undo());
     }
 
     #[test]
@@ -14845,7 +14583,7 @@ mod transpose_tests {
             app.cursor_moved(corner, false);
             assert!(app.hover.is_none(), "no brush ring in the border");
             app.left_press(false, false);
-            assert!(app.nav.is_some() && app.stroke.is_none() && app.transpose.is_none());
+            assert!(app.nav.is_some() && app.session.stroke.is_none() && app.transpose.is_none());
             // Alt + click, release Alt, drag: zoom back out.
             app.modifiers = ModifiersState::ALT;
             app.left_release();
@@ -14860,7 +14598,7 @@ mod transpose_tests {
         // Inside the frame the same press sculpts.
         app.on_key(KeyCode::KeyQ);
         drag(&mut app, Vec2::new(40.0, 40.0), Vec2::new(60.0, 40.0));
-        assert!(app.history.can_undo());
+        assert!(app.session.history.can_undo());
     }
 }
 
@@ -14888,7 +14626,7 @@ mod mask_tests {
     }
 
     fn masked(app: &App) -> usize {
-        app.doc.mesh().mask.iter().filter(|&&m| m > 127).count()
+        app.session.doc.mesh().mask.iter().filter(|&&m| m > 127).count()
     }
 
     #[test]
@@ -14899,15 +14637,15 @@ mod mask_tests {
         let ctrl = ModifiersState::CONTROL;
         drag(&mut app, c, c + Vec2::new(80.0, 0.0), ctrl);
         let painted = masked(&app);
-        assert!(painted > 0 && painted < app.doc.mesh().vertex_count() / 2, "{painted}");
-        assert!(app.history.can_undo());
+        assert!(painted > 0 && painted < app.session.doc.mesh().vertex_count() / 2, "{painted}");
+        assert!(app.session.history.can_undo());
         // Ctrl + click on the background inverts, again inverts back.
         drag(&mut app, background, background, ctrl);
-        assert_eq!(masked(&app), app.doc.mesh().vertex_count() - painted);
+        assert_eq!(masked(&app), app.session.doc.mesh().vertex_count() - painted);
         drag(&mut app, background, background, ctrl);
         assert_eq!(masked(&app), painted);
         // Ctrl + click on the model blurs: the soft band widens.
-        let soft = |app: &App| app.doc.mesh().mask.iter().filter(|&&m| m > 10 && m < 245).count();
+        let soft = |app: &App| app.session.doc.mesh().mask.iter().filter(|&&m| m > 10 && m < 245).count();
         let s0 = soft(&app);
         drag(&mut app, c, c, ctrl);
         assert!(soft(&app) > s0);
@@ -14916,17 +14654,17 @@ mod mask_tests {
         assert!(masked(&app) < painted / 2);
         // Ctrl + drag on the background clears.
         drag(&mut app, background, background + Vec2::new(60.0, 40.0), ctrl);
-        assert!(app.doc.mesh().mask.is_empty());
+        assert!(app.session.doc.mesh().mask.is_empty());
         // Undo walks back through the five steps after the first stroke.
         for _ in 0..5 {
-            app.history.undo(&mut app.doc);
+            app.session.history.undo(&mut app.session.doc);
         }
         assert_eq!(masked(&app), painted);
-        app.history.undo(&mut app.doc);
+        app.session.history.undo(&mut app.session.doc);
         assert_eq!(masked(&app), 0);
         // Shortcuts: Ctrl + A masks all, Ctrl + Shift + A clears.
         assert!(app.mask_op(MaskOp::All));
-        assert_eq!(masked(&app), app.doc.mesh().vertex_count());
+        assert_eq!(masked(&app), app.session.doc.mesh().vertex_count());
         assert!(app.mask_op(MaskOp::Clear));
         assert!(!app.mask_op(MaskOp::Clear), "clearing nothing is not an undo step");
     }
@@ -14937,23 +14675,23 @@ mod mask_tests {
         // sculpt brush's does not leak into them.
         let mut app = app();
         let c = app.project(Vec3::ZERO);
-        let peak = |app: &App| app.doc.mesh().mask.iter().copied().max().unwrap_or(0);
-        app.workspace.select_brush(&mut app.brush, BrushKind::ClayBuildup);
-        app.brush.strength = 0.05;
+        let peak = |app: &App| app.session.doc.mesh().mask.iter().copied().max().unwrap_or(0);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::ClayBuildup);
+        app.session.brush.strength = 0.05;
         drag(&mut app, c, c + Vec2::new(30.0, 0.0), ModifiersState::CONTROL);
         assert_eq!(peak(&app), 255, "Mask Pen starts at full intensity");
-        assert_eq!(app.brush.strength, 0.05, "the sculpt brush keeps its own");
+        assert_eq!(app.session.brush.strength, 0.05, "the sculpt brush keeps its own");
         // Turn the mask brush down: Ctrl masks lightly, whatever the sculpt brush has.
         app.mask_op(MaskOp::Clear);
-        app.workspace.select_brush(&mut app.brush, BrushKind::MaskPen);
-        app.brush.strength = 0.1;
-        app.workspace.select_brush(&mut app.brush, BrushKind::ClayBuildup);
-        app.brush.strength = 1.0;
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::MaskPen);
+        app.session.brush.strength = 0.1;
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::ClayBuildup);
+        app.session.brush.strength = 1.0;
         drag(&mut app, c, c + Vec2::new(30.0, 0.0), ModifiersState::CONTROL);
         let light = peak(&app);
         assert!(light > 0 && light < 128, "{light}");
         // Shift smooths with Smooth's intensity, at the shared Draw Size.
-        app.brush.radius = 0.31;
+        app.session.brush.radius = 0.31;
         app.modifiers = ModifiersState::SHIFT;
         let smooth = app.effective_brush();
         app.modifiers = ModifiersState::empty();
@@ -14965,28 +14703,28 @@ mod mask_tests {
         let mut app = app();
         let c = app.project(Vec3::ZERO);
         app.mask_op(MaskOp::All);
-        let before = app.doc.mesh().positions.clone();
+        let before = app.session.doc.mesh().positions.clone();
         // A Draw stroke on a fully masked model moves nothing.
         drag(&mut app, c, c + Vec2::new(60.0, 0.0), ModifiersState::empty());
-        assert_eq!(app.doc.mesh().positions, before);
+        assert_eq!(app.session.doc.mesh().positions, before);
         // Free the front, then move with Transpose: only the front moves.
-        app.brush.strength = 1.0;
+        app.session.brush.strength = 1.0;
         drag(&mut app, c, c + Vec2::new(1.0, 5.0), ModifiersState::CONTROL | ModifiersState::ALT);
-        let front = app.doc.mesh().positions.iter().enumerate()
+        let front = app.session.doc.mesh().positions.iter().enumerate()
             .max_by(|a, b| a.1.dot(app.camera.eye()).total_cmp(&b.1.dot(app.camera.eye()))).unwrap().0;
-        let back = app.doc.mesh().positions.iter().enumerate()
+        let back = app.session.doc.mesh().positions.iter().enumerate()
             .min_by(|a, b| a.1.dot(app.camera.eye()).total_cmp(&b.1.dot(app.camera.eye()))).unwrap().0;
-        assert!(app.doc.mesh().mask[front] < 64 && app.doc.mesh().mask[back] == 255);
+        assert!(app.session.doc.mesh().mask[front] < 64 && app.session.doc.mesh().mask[back] == 255);
         app.on_key(KeyCode::KeyW);
         drag(&mut app, c, c + Vec2::new(200.0, 0.0), ModifiersState::empty());
         let mid = app.project(app.action_line.unwrap().mid());
         drag(&mut app, mid, mid + Vec2::new(0.0, -120.0), ModifiersState::empty());
-        let after = app.doc.mesh().positions.clone();
+        let after = app.session.doc.mesh().positions.clone();
         assert!((after[front] - before[front]).length() > 0.1, "the free front moved");
         assert!((after[back] - before[back]).length() < 1e-5, "the masked back stayed");
         // One undo step brings it back.
-        app.history.undo(&mut app.doc);
-        let worst = app.doc.mesh().positions.iter().zip(&before).map(|(p, q)| (*p - *q).length()).fold(0.0f32, f32::max);
+        app.session.history.undo(&mut app.session.doc);
+        let worst = app.session.doc.mesh().positions.iter().zip(&before).map(|(p, q)| (*p - *q).length()).fold(0.0f32, f32::max);
         assert!(worst < 1e-4, "{worst}");
     }
 
@@ -14994,7 +14732,7 @@ mod mask_tests {
     fn masking_polygroups_and_visibility_work_together() {
         let mut app = app();
         let c = app.project(Vec3::ZERO);
-        let n = app.doc.mesh().vertex_count();
+        let n = app.session.doc.mesh().vertex_count();
         // Paint a mask, then Ctrl + W: the masked polygons become a group and the mask goes.
         drag(&mut app, c, c + Vec2::new(80.0, 0.0), ModifiersState::CONTROL);
         let painted = masked(&app);
@@ -15003,46 +14741,46 @@ mod mask_tests {
         app.on_key(KeyCode::KeyW);
         app.modifiers = ModifiersState::empty();
         app.run_pending_vis();
-        assert_eq!(app.doc.mesh().group_count(), 2);
-        assert!(app.doc.mesh().mask.is_empty(), "Group Masked clears the mask");
+        assert_eq!(app.session.doc.mesh().group_count(), 2);
+        assert!(app.session.doc.mesh().mask.is_empty(), "Group Masked clears the mask");
         // The new group sits where the mask was.
-        let mesh = app.doc.mesh();
+        let mesh = app.session.doc.mesh();
         let in_group = (0..mesh.triangle_count() as u32).filter(|&t| mesh.group(t) == 1).count();
         assert!(in_group > 0 && in_group < mesh.triangle_count() / 2);
         // One undo brings back both the mask and the single group.
-        app.history.undo(&mut app.doc);
+        app.session.history.undo(&mut app.session.doc);
         assert_eq!(masked(&app), painted);
-        assert_eq!(app.doc.mesh().group_count(), 1);
-        app.history.redo(&mut app.doc);
-        assert_eq!(app.doc.mesh().group_count(), 2);
-        assert!(app.doc.mesh().mask.is_empty());
+        assert_eq!(app.session.doc.mesh().group_count(), 1);
+        app.session.history.redo(&mut app.session.doc);
+        assert_eq!(app.session.doc.mesh().group_count(), 2);
+        assert!(app.session.doc.mesh().mask.is_empty());
 
         // Hide everything but the new group (Ctrl + Shift + click on it).
         drag(&mut app, c, c, ModifiersState::CONTROL | ModifiersState::SHIFT);
-        let shown = app.doc.mesh().shown.clone();
+        let shown = app.session.doc.mesh().shown.clone();
         assert!(!shown.is_empty());
         let hidden_only: Vec<usize> = (0..n).filter(|&v| shown[v] == 0).collect();
         assert!(!hidden_only.is_empty());
         // Ctrl + A masks what is shown only; inverting leaves hidden vertices alone too.
         assert!(app.mask_op(MaskOp::All));
-        assert!(hidden_only.iter().all(|&v| app.doc.mesh().mask[v] == 0));
-        assert!((0..n).filter(|&v| shown[v] != 0).all(|v| app.doc.mesh().mask[v] == 255));
+        assert!(hidden_only.iter().all(|&v| app.session.doc.mesh().mask[v] == 0));
+        assert!((0..n).filter(|&v| shown[v] != 0).all(|v| app.session.doc.mesh().mask[v] == 255));
         app.mask_op(MaskOp::Clear);
         // A mask stroke across the border does not reach hidden vertices.
         drag(&mut app, c, c + Vec2::new(300.0, 0.0), ModifiersState::CONTROL);
-        assert!(hidden_only.iter().all(|&v| app.doc.mesh().mask.get(v).copied().unwrap_or(0) == 0));
+        assert!(hidden_only.iter().all(|&v| app.session.doc.mesh().mask.get(v).copied().unwrap_or(0) == 0));
         app.mask_op(MaskOp::Clear);
         // Transpose moves what is shown; hidden vertices stay.
-        let before = app.doc.mesh().positions.clone();
+        let before = app.session.doc.mesh().positions.clone();
         app.on_key(KeyCode::KeyW);
         drag(&mut app, c, c + Vec2::new(150.0, 0.0), ModifiersState::empty());
         let mid = app.project(app.action_line.unwrap().mid());
         drag(&mut app, mid, mid + Vec2::new(0.0, -100.0), ModifiersState::empty());
-        let after = &app.doc.mesh().positions;
+        let after = &app.session.doc.mesh().positions;
         assert!(hidden_only.iter().all(|&v| after[v] == before[v]), "a hidden vertex moved");
         assert!((0..n).any(|v| shown[v] != 0 && (after[v] - before[v]).length() > 0.05), "the shown part moved");
-        app.history.undo(&mut app.doc);
-        let worst = app.doc.mesh().positions.iter().zip(&before).map(|(p, q)| (*p - *q).length()).fold(0.0f32, f32::max);
+        app.session.history.undo(&mut app.session.doc);
+        let worst = app.session.doc.mesh().positions.iter().zip(&before).map(|(p, q)| (*p - *q).length()).fold(0.0f32, f32::max);
         assert!(worst < 1e-4);
     }
 
@@ -15055,10 +14793,10 @@ mod mask_tests {
         let centre = app.viewport() * 0.5;
         drag(&mut app, centre - Vec2::splat(150.0), centre + Vec2::splat(150.0), ModifiersState::CONTROL | ModifiersState::SHIFT);
         drag(&mut app, c, c + Vec2::new(60.0, 30.0), ModifiersState::CONTROL);
-        let mask = app.doc.mesh().mask.clone();
-        assert!(!mask.is_empty() && app.doc.mesh().hidden_count() > 0);
-        let marks = app.doc.marks();
-        let packed = app.doc.pack_copy();
+        let mask = app.session.doc.mesh().mask.clone();
+        assert!(!mask.is_empty() && app.session.doc.mesh().hidden_count() > 0);
+        let marks = app.session.doc.marks();
+        let packed = app.session.doc.pack_copy();
         for version in [1u32, 2, 3] {
             let bytes = project::write_version(Vec::new(), &[("A", true, &packed)], 0, version).unwrap();
             let p = project::read_from(&bytes[..], bytes.len() as u64).unwrap_or_else(|e| panic!("version {version}: {e}"));
@@ -15080,14 +14818,14 @@ mod mask_tests {
         let mut app = app();
         let c = app.project(Vec3::ZERO);
         drag(&mut app, c, c + Vec2::new(80.0, 0.0), ModifiersState::CONTROL);
-        let mask = app.doc.mesh().mask.clone();
+        let mask = app.session.doc.mesh().mask.clone();
         let path = std::env::temp_dir().join(format!("klay-mask-{}.klay", std::process::id()));
         app.project_path = path.to_string_lossy().to_string();
         app.save_project();
         let mut other = App::new(4, false, 1000);
         other.open_project(&app.project_path.clone());
         assert!(other.status.starts_with("Opened"), "{}", other.status);
-        assert_eq!(other.doc.mesh().mask, mask);
+        assert_eq!(other.session.doc.mesh().mask, mask);
         let _ = std::fs::remove_file(&path);
     }
 }
@@ -15116,7 +14854,7 @@ mod pressure_tests {
 
     /// Largest move of any vertex since `before`, and how many moved.
     fn moved(app: &App, before: &[Vec3]) -> (f32, usize) {
-        let d: Vec<f32> = app.doc.mesh().positions.iter().zip(before).map(|(a, b)| (*a - *b).length()).collect();
+        let d: Vec<f32> = app.session.doc.mesh().positions.iter().zip(before).map(|(a, b)| (*a - *b).length()).collect();
         (d.iter().copied().fold(0.0, f32::max), d.iter().filter(|&&x| x > 1e-7).count())
     }
 
@@ -15153,7 +14891,7 @@ mod pressure_tests {
             app.pressure = p;
             let c = app.project(Vec3::ZERO);
             drag(&mut app, c, c + Vec2::new(80.0, 0.0), ModifiersState::CONTROL);
-            app.doc.mesh().mask.iter().map(|&m| m as u64).sum()
+            app.session.doc.mesh().mask.iter().map(|&m| m as u64).sum()
         };
         let (mouse, full, half) = (total(None), total(Some(1.0)), total(Some(0.5)));
         assert!(mouse > 0);
@@ -15165,9 +14903,9 @@ mod pressure_tests {
     fn grab_keeps_its_size_and_strength_under_any_pressure() {
         let pull = |p: Option<f32>| -> (f32, usize) {
             let mut app = app();
-            app.brush.kind = BrushKind::Grab;
+            app.session.brush.kind = BrushKind::Grab;
             app.pressure = p;
-            let before = app.doc.mesh().positions.clone();
+            let before = app.session.doc.mesh().positions.clone();
             let c = app.project(Vec3::ZERO);
             drag(&mut app, c, c + Vec2::new(60.0, 0.0), ModifiersState::empty());
             moved(&app, &before)
@@ -15185,7 +14923,7 @@ mod pressure_tests {
             app.pressure = p;
             app.workspace.pressure_size = size;
             app.workspace.pressure_intensity = intensity;
-            let before = app.doc.mesh().positions.clone();
+            let before = app.session.doc.mesh().positions.clone();
             let c = app.project(Vec3::ZERO);
             drag(&mut app, c, c + Vec2::new(60.0, 0.0), ModifiersState::empty());
             moved(&app, &before)
@@ -15205,10 +14943,10 @@ mod surface_input_tests {
     fn app()->App {
         let mut app=App::new(30,false,usize::MAX);app.camera.aspect=1.6;
         app.canvas_rect=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.0,1000.0));
-        app.workspace.assets=sculpt::StampSettings::default();app.brush.strength=1.0;app
+        app.workspace.assets=sculpt::StampSettings::default();app.session.brush.strength=1.0;app
     }
     fn drag(app:&mut App,kind:BrushKind,alt:bool) {
-        let c=app.project(Vec3::ZERO);app.workspace.select_brush(&mut app.brush,kind);
+        let c=app.project(Vec3::ZERO);app.workspace.select_brush(&mut app.session.brush,kind);
         app.modifiers=if alt {ModifiersState::ALT}else{ModifiersState::empty()};
         let a=c+Vec2::new(-80.0,-60.0);let b=c+Vec2::new(80.0,60.0);
         app.cursor_moved(a,false);app.left_press(false,false);
@@ -15220,7 +14958,7 @@ mod surface_input_tests {
     /// Drag a straight line across the model, `dy` pixels above its middle.
     fn line(app:&mut App,kind:BrushKind,dy:f32,mods:ModifiersState) {
         let c=app.project(Vec3::ZERO);
-        if mods.is_empty() {app.workspace.select_brush(&mut app.brush,kind);}
+        if mods.is_empty() {app.workspace.select_brush(&mut app.session.brush,kind);}
         app.modifiers=mods;
         app.cursor_moved(c+Vec2::new(-500.0,dy),false);app.left_press(false,false);
         app.cursor_moved(c+Vec2::new(500.0,dy),false);app.left_release();
@@ -15238,7 +14976,7 @@ mod surface_input_tests {
             drag(&mut a,kind,false);
             let shown=(0..n as u32).filter(|&t|a.mesh().visible(t)).count();
             assert!(shown>0 && shown<n,"{kind:?}: {shown} of {n}");
-            a.history.undo(&mut a.doc);
+            a.session.history.undo(&mut a.session.doc);
             assert_eq!((0..n as u32).filter(|&t|a.mesh().visible(t)).count(),n);
             drag(&mut a,kind,true);
             let hidden=(0..n as u32).filter(|&t|!a.mesh().visible(t)).count();
@@ -15260,7 +14998,7 @@ mod surface_input_tests {
                 }
             }
             assert_ne!(a.mesh().positions,before);
-            a.history.undo(&mut a.doc);assert_eq!(a.mesh().positions,before,"{kind:?} undo");
+            a.session.history.undo(&mut a.session.doc);assert_eq!(a.mesh().positions,before,"{kind:?} undo");
         }
     }
     #[test]
@@ -15275,7 +15013,7 @@ mod surface_input_tests {
         assert!(m.positions.iter().all(|p|plane.truncate().dot(*p)+plane.w<1e-4),"something is left past the cut");
         assert!(closed(m),"the trimmed model is closed");
         assert!(m.group_count()>=2,"the cap has its own polygroup");
-        a.history.undo(&mut a.doc);
+        a.session.history.undo(&mut a.session.doc);
         assert_eq!((a.mesh().vertex_count(),a.mesh().triangle_count()),before);
         // Slice: same surface, one more polygroup, no triangle across the line.
         let mut a=app();let groups=a.mesh().group_count();
@@ -15300,18 +15038,18 @@ mod surface_input_tests {
             assert!(s.x>lo.x-slack&&s.x<hi.x+slack&&s.y>lo.y-slack&&s.y<hi.y+slack,"{s:?}");
         }
         assert!(closed(a.mesh()));
-        a.history.undo(&mut a.doc);
+        a.session.history.undo(&mut a.session.doc);
         assert!(a.mesh().positions.iter().all(|p|(p.length()-1.0).abs()<0.05),"undo brings the sphere back");
     }
     #[test]
     fn ctrl_shift_uses_the_last_picked_gesture_tool() {
         let mut a=app();
-        a.workspace.select_brush(&mut a.brush,BrushKind::SliceCurve);
-        a.workspace.select_brush(&mut a.brush,BrushKind::Draw);
+        a.workspace.select_brush(&mut a.session.brush,BrushKind::SliceCurve);
+        a.workspace.select_brush(&mut a.session.brush,BrushKind::Draw);
         assert_eq!(a.workspace.gesture_tool,BrushKind::SliceCurve);
         let (groups,before)=(a.mesh().group_count(),a.mesh().positions.len());
         line(&mut a,BrushKind::Draw,-100.0,ModifiersState::CONTROL|ModifiersState::SHIFT);
-        assert_eq!(a.brush.kind,BrushKind::Draw);
+        assert_eq!(a.session.brush.kind,BrushKind::Draw);
         assert_eq!(a.mesh().group_count(),groups+1);
         assert!(a.mesh().positions.len()>before);
     }
@@ -15321,22 +15059,22 @@ mod surface_input_tests {
             let mut a=app();let before=a.mesh().positions.clone();drag(&mut a,kind,false);
             let after=a.mesh().mask.clone();assert!(after.iter().any(|&v|v>0),"{kind:?}");
             assert_eq!(a.mesh().positions,before);assert!(!a.busy());
-            a.history.undo(&mut a.doc);assert!(a.mesh().mask.iter().all(|&v|v==0));
-            a.history.redo(&mut a.doc);assert_eq!(a.mesh().mask,after);
+            a.session.history.undo(&mut a.session.doc);assert!(a.mesh().mask.iter().all(|&v|v==0));
+            a.session.history.redo(&mut a.session.doc);assert_eq!(a.mesh().mask,after);
             drag(&mut a,kind,true);assert!(a.mesh().mask.iter().all(|&v|v==0),"{kind:?} erase");
         }
     }
     #[test]
     fn direct_mask_click_and_remembered_ctrl_brush_work() {
         let mut a=app();let c=a.project(Vec3::ZERO);let original=a.mesh().positions.clone();
-        a.workspace.select_brush(&mut a.brush,BrushKind::MaskPen);
+        a.workspace.select_brush(&mut a.session.brush,BrushKind::MaskPen);
         a.cursor_moved(c,false);a.left_press(false,false);a.left_release();
         assert!(a.mesh().mask.iter().any(|&v|v>0));assert_eq!(a.mesh().positions,original);
         a.mask_op(MaskOp::Clear);
-        a.workspace.select_brush(&mut a.brush,BrushKind::MaskCircle);
-        a.workspace.select_brush(&mut a.brush,BrushKind::Draw);a.modifiers=ModifiersState::CONTROL;
+        a.workspace.select_brush(&mut a.session.brush,BrushKind::MaskCircle);
+        a.workspace.select_brush(&mut a.session.brush,BrushKind::Draw);a.modifiers=ModifiersState::CONTROL;
         a.cursor_moved(c-Vec2::splat(70.0),false);a.left_press(false,false);a.cursor_moved(c+Vec2::splat(70.0),false);a.left_release();
-        assert_eq!(a.brush.kind,BrushKind::Draw);assert!(a.mesh().mask.iter().any(|&v|v>0));
+        assert_eq!(a.session.brush.kind,BrushKind::Draw);assert!(a.mesh().mask.iter().any(|&v|v>0));
         assert_eq!(a.mesh().positions,original);
         a.mask_op(MaskOp::Clear);a.cursor_moved(Vec2::splat(90.0),false);a.left_press(false,false);a.left_release();
         assert!(a.mesh().mask.iter().all(|&v|v==255),"Ctrl background click still inverts with a shape brush");
@@ -15344,7 +15082,7 @@ mod surface_input_tests {
     #[test]
     fn a_symmetric_clip_in_a_turned_view_cuts_no_deeper_than_the_guide() {
         let mut a=app();a.workspace.symmetry=true;a.camera.yaw+=0.6;a.camera.pitch+=0.25;
-        a.workspace.select_brush(&mut a.brush,BrushKind::ClipLine);
+        a.workspace.select_brush(&mut a.session.brush,BrushKind::ClipLine);
         let c=a.project(Vec3::ZERO);
         let before=a.mesh().positions.clone();
         let (s,e)=(c+Vec2::new(-400.0,-150.0),c+Vec2::new(400.0,-150.0));
@@ -15387,7 +15125,7 @@ mod surface_input_tests {
         for levels in 0..=2 {
             let mut a=app();
             for _ in 0..levels {a.divide();}
-            a.workspace.select_brush(&mut a.brush,BrushKind::ClipLine);
+            a.workspace.select_brush(&mut a.session.brush,BrushKind::ClipLine);
             let c=a.project(Vec3::ZERO);
             // The last two cross the earlier cuts at wide angles, the way a pie slice is cut.
             let cuts=[(Vec2::new(150.0,-400.0),Vec2::new(150.0,400.0)),(Vec2::new(-400.0,-120.0),Vec2::new(400.0,-140.0)),(Vec2::new(-300.0,300.0),Vec2::new(200.0,-300.0)),(Vec2::new(-120.0,400.0),Vec2::new(300.0,-400.0))];
@@ -15411,7 +15149,7 @@ mod surface_input_tests {
                 }
                 // Step down and up again: the levels must not drift.
                 if levels>0 {
-                    let top=a.doc.active();let at_top=a.mesh().positions.clone();
+                    let top=a.session.doc.active();let at_top=a.mesh().positions.clone();
                     a.set_level(0);a.set_level(top);
                     let drift=a.mesh().positions.iter().zip(&at_top).map(|(p,q)|p.distance(*q)).fold(0.0f32,f32::max);
                     assert_eq!(drift,0.0,"levels {levels} clip {k}: level round trip drift");
@@ -15424,7 +15162,7 @@ mod surface_input_tests {
         let mut a = app();
         let c = a.project(Vec3::ZERO);
         let original = a.mesh().positions.clone();
-        a.workspace.select_brush(&mut a.brush, BrushKind::ClipLine);
+        a.workspace.select_brush(&mut a.session.brush, BrushKind::ClipLine);
         let start = c + Vec2::new(-85.0, 300.0);
         let cursor = c + Vec2::new(-60.0, -300.0);
         a.cursor_moved(start, false);
@@ -15460,13 +15198,13 @@ mod surface_input_tests {
     #[test]
     fn clip_can_start_off_mesh_cancel_and_undo() {
         let mut a=app();let c=a.project(Vec3::ZERO);let original=a.mesh().positions.clone();
-        a.workspace.select_brush(&mut a.brush,BrushKind::ClipLine);
+        a.workspace.select_brush(&mut a.session.brush,BrushKind::ClipLine);
         let start=c+Vec2::new(80.0,-400.0);let end=c+Vec2::new(80.0,400.0);
         a.cursor_moved(start,false);a.left_press(false,false);a.cursor_moved(end,false);
         assert!(a.gesture.is_some()&&a.nav.is_none());assert!(a.workspace.gesture_preview.is_some());
-        a.on_key(KeyCode::Escape);a.left_release();assert_eq!(a.mesh().positions,original);assert!(!a.history.can_undo());
+        a.on_key(KeyCode::Escape);a.left_release();assert_eq!(a.mesh().positions,original);assert!(!a.session.history.can_undo());
         a.cursor_moved(start,false);a.left_press(false,false);a.cursor_moved(end,false);a.left_release();
-        assert_ne!(a.mesh().positions,original);a.history.undo(&mut a.doc);assert_eq!(a.mesh().positions,original);
+        assert_ne!(a.mesh().positions,original);a.session.history.undo(&mut a.session.doc);assert_eq!(a.mesh().positions,original);
     }
 }
 
@@ -15498,8 +15236,8 @@ mod curve_input_tests {
     #[test]
     fn zipper_strokes_along_a_curve_by_default_and_bends() {
         let mut a = app();
-        a.workspace.select_brush(&mut a.brush, BrushKind::Zipper);
-        a.brush.radius = 0.2;
+        a.workspace.select_brush(&mut a.session.brush, BrushKind::Zipper);
+        a.session.brush.radius = 0.2;
         assert!(a.curve_mode(BrushKind::Zipper) && !a.curve_mode(BrushKind::Draw));
         let original = a.mesh().positions.clone();
         let c = a.project(Vec3::ZERO) - Vec2::new(150.0, 0.0);
@@ -15509,7 +15247,7 @@ mod curve_input_tests {
         a.left_release();
         let applied = a.mesh().positions.clone();
         assert_ne!(applied, original);
-        assert!(a.history.can_undo() && a.live_curve().is_some());
+        assert!(a.session.history.can_undo() && a.live_curve().is_some());
         assert!(a.curve_preview().is_some_and(|p| !p.drawing && !p.pieces.is_empty()));
         // Grab the middle of the curve and pull it.
         let mid = { let c = &a.curve.as_ref().unwrap().curve; c.points[c.points.len() / 2] };
@@ -15523,27 +15261,27 @@ mod curve_input_tests {
         assert_ne!(bent, applied);
         assert!(a.live_curve().is_some(), "still bendable");
         // Undo the bend, then the curve.
-        a.history.undo(&mut a.doc);
+        a.session.history.undo(&mut a.session.doc);
         let d = a.mesh().positions.iter().zip(&applied).map(|(p, q)| p.distance(*q)).fold(0.0f32, f32::max);
         assert!(d < 1e-6, "{d}");
         assert!(a.live_curve().is_none(), "an undo lets the curve go");
-        a.history.undo(&mut a.doc);
+        a.session.history.undo(&mut a.session.doc);
         assert_eq!(a.mesh().positions, original);
     }
 
     #[test]
     fn another_edit_or_esc_lets_the_curve_go_and_freehand_stays_the_default() {
         let mut a = app();
-        a.workspace.select_brush(&mut a.brush, BrushKind::Zipper);
+        a.workspace.select_brush(&mut a.session.brush, BrushKind::Zipper);
         let c = a.project(Vec3::ZERO) - Vec2::new(100.0, 0.0);
         drag(&mut a, c, 200.0, true);
         assert!(a.live_curve().is_some());
         // A freehand Draw stroke elsewhere: the curve can no longer be bent.
-        a.workspace.select_brush(&mut a.brush, BrushKind::Draw);
+        a.workspace.select_brush(&mut a.session.brush, BrushKind::Draw);
         drag(&mut a, c + Vec2::new(0.0, 120.0), 100.0, true);
         assert!(a.live_curve().is_none());
         // Esc lets a curve go and keeps its result.
-        a.workspace.select_brush(&mut a.brush, BrushKind::Zipper);
+        a.workspace.select_brush(&mut a.session.brush, BrushKind::Zipper);
         drag(&mut a, c - Vec2::new(0.0, 120.0), 200.0, true);
         let result = a.mesh().positions.clone();
         assert!(a.curve.is_some());
@@ -15555,9 +15293,9 @@ mod curve_input_tests {
         a.left_release();
         assert_eq!(a.mesh().positions, result);
         // Any dab brush can stroke along a curve; Freehand turns it off again.
-        let undo_steps = |a: &App| a.history.edits();
+        let undo_steps = |a: &App| a.session.history.edits();
         a.workspace.set_curve_mode(BrushKind::DamStandard, true);
-        a.workspace.select_brush(&mut a.brush, BrushKind::DamStandard);
+        a.workspace.select_brush(&mut a.session.brush, BrushKind::DamStandard);
         let before = (a.mesh().positions.clone(), undo_steps(&a));
         drag(&mut a, c + Vec2::new(0.0, 60.0), 200.0, false);
         assert_eq!(a.mesh().positions, before.0);
@@ -15573,58 +15311,58 @@ mod curve_input_tests {
 
     fn tube_app() -> App {
         let mut a = app();
-        a.workspace.select_brush(&mut a.brush, BrushKind::CurveTube);
-        a.brush.radius = 0.05;
+        a.workspace.select_brush(&mut a.session.brush, BrushKind::CurveTube);
+        a.session.brush.radius = 0.05;
         a
     }
 
     #[test]
     fn zremesher_guides_are_drawn_deleted_and_followed() {
         let mut a = app();
-        a.workspace.select_brush(&mut a.brush, BrushKind::ZRemesherGuide);
-        a.brush.radius = 0.05;
+        a.workspace.select_brush(&mut a.session.brush, BrushKind::ZRemesherGuide);
+        a.session.brush.radius = 0.05;
         assert!(a.curve_mode(BrushKind::ZRemesherGuide), "ZRemesherGuide always draws a curve");
-        let (positions, edits) = (a.mesh().positions.clone(), a.history.edits());
+        let (positions, edits) = (a.mesh().positions.clone(), a.session.history.edits());
         let c = a.project(Vec3::ZERO) - Vec2::new(150.0, 0.0);
         drag(&mut a, c, 300.0, true);
         // A guide on the front of the unit sphere changes history without changing geometry.
         assert_eq!(a.mesh().positions, positions);
-        assert_eq!(a.history.edits(), edits + 1);
-        let guides = &a.subtools[a.active_tool].guides;
+        assert_eq!(a.session.history.edits(), edits + 1);
+        let guides = &a.session.subtools[a.session.active_tool].guides;
         assert_eq!(guides.len(), 1);
         assert!(guides[0].points.len() > 20 && guides[0].points.iter().all(|p| (p.length() - 1.0).abs() < 0.03 && p.z > 0.0));
         assert!(!a.guides_preview().is_empty(), "drawn while the brush is ZRemesherGuide");
-        let line = super::guide_lines(&a.subtools[a.active_tool].guides);
+        let line = super::guide_lines(&a.session.subtools[a.session.active_tool].guides);
         a.history_jump(-1);
-        assert!(a.subtools[a.active_tool].guides.is_empty());
+        assert!(a.session.subtools[a.session.active_tool].guides.is_empty());
         a.history_jump(1);
-        assert_eq!(super::guide_lines(&a.subtools[a.active_tool].guides), line);
+        assert_eq!(super::guide_lines(&a.session.subtools[a.session.active_tool].guides), line);
         // A whole-tool transform and its undo keep the guide on the mesh.
         let offset = Vec3::X * 0.125;
         a.apply_transform(Affine::translation(offset));
-        assert!(a.subtools[a.active_tool].guides[0].points[0].distance(line[0][0] + offset) < 1e-6);
+        assert!(a.session.subtools[a.session.active_tool].guides[0].points[0].distance(line[0][0] + offset) < 1e-6);
         a.history_jump(-1);
-        assert!(a.subtools[a.active_tool].guides[0].points[0].distance(line[0][0]) < 1e-6);
+        assert!(a.session.subtools[a.session.active_tool].guides[0].points[0].distance(line[0][0]) < 1e-6);
         // Alt + click on it deletes it.
-        let mid = { let g = &a.subtools[a.active_tool].guides[0]; g.points[g.points.len() / 2] };
+        let mid = { let g = &a.session.subtools[a.session.active_tool].guides[0]; g.points[g.points.len() / 2] };
         a.modifiers = ModifiersState::ALT;
         a.cursor_moved(a.project(mid), false);
         a.left_press(false, false);
         a.left_release();
         a.modifiers = ModifiersState::empty();
-        assert!(a.subtools[a.active_tool].guides.is_empty());
+        assert!(a.session.subtools[a.session.active_tool].guides.is_empty());
         assert!(a.mesh().positions.iter().zip(&positions).all(|(p, q)| p.distance(*q) < 1e-6));
         a.history_jump(-1);
-        assert_eq!(a.subtools[a.active_tool].guides.len(), 1);
+        assert_eq!(a.session.subtools[a.session.active_tool].guides.len(), 1);
         a.history_jump(1);
-        assert!(a.subtools[a.active_tool].guides.is_empty());
+        assert!(a.session.subtools[a.session.active_tool].guides.is_empty());
         a.history_jump(-1);
         a.clear_guides();
-        assert!(a.subtools[a.active_tool].guides.is_empty());
+        assert!(a.session.subtools[a.session.active_tool].guides.is_empty());
         a.history_jump(-1);
-        assert_eq!(a.subtools[a.active_tool].guides.len(), 1);
+        assert_eq!(a.session.subtools[a.session.active_tool].guides.len(), 1);
         // ZRemesher puts a loop on the restored guide and keeps it.
-        let line = super::guide_lines(&a.subtools[a.active_tool].guides);
+        let line = super::guide_lines(&a.session.subtools[a.session.active_tool].guides);
         a.workspace.zremesh.target_k = 1.0;
         a.workspace.zremesh.curves_strength = 100.0;
         a.zremesh_now();
@@ -15637,14 +15375,14 @@ mod curve_input_tests {
         };
         let on = a.mesh().positions.iter().filter(|&&p| near(p) < 1e-4).count();
         assert!(on >= 6, "{on} vertices on the guide");
-        assert_eq!(a.subtools[a.active_tool].guides.len(), 1, "guides stay after ZRemesher");
+        assert_eq!(a.session.subtools[a.session.active_tool].guides.len(), 1, "guides stay after ZRemesher");
     }
 
     #[test]
     fn alt_click_deletes_a_guide_segment_even_off_the_mesh() {
         let mut a = app();
         a.camera.distance = 4.5;
-        a.workspace.select_brush(&mut a.brush, BrushKind::ZRemesherGuide);
+        a.workspace.select_brush(&mut a.session.brush, BrushKind::ZRemesherGuide);
         let start = Vec3::new(-0.6, 1.3, 0.0);
         let end = Vec3::new(0.6, 1.3, 0.0);
         let guide = curve::Curve::from_hits(&[Some((start, Vec3::Z)), Some((end, Vec3::Z))], 2.0);
@@ -15657,9 +15395,9 @@ mod curve_input_tests {
         assert!(!a.in_canvas_border());
         a.left_press(false, false);
         a.left_release();
-        assert!(a.subtools[a.active_tool].guides.is_empty());
+        assert!(a.session.subtools[a.session.active_tool].guides.is_empty());
         a.history_jump(-1);
-        assert_eq!(a.subtools[a.active_tool].guides.len(), 1);
+        assert_eq!(a.session.subtools[a.session.active_tool].guides.len(), 1);
     }
 
     #[test]
@@ -15695,22 +15433,22 @@ mod curve_input_tests {
         let lift = |p: &[Vec3]| p.iter().map(|q| q.y).fold(f32::MIN, f32::max);
         assert!(lift(&bent[verts..]) > lift(&tube) + 0.05, "pulled up the screen");
         // Undo the bend, then the tube; redo both.
-        a.history.undo(&mut a.doc);
+        a.session.history.undo(&mut a.session.doc);
         assert_eq!(a.mesh().positions[verts..], tube[..]);
-        a.history.undo(&mut a.doc);
+        a.session.history.undo(&mut a.session.doc);
         assert_eq!(a.mesh().positions, positions);
         assert_eq!(a.mesh().group_count(), groups);
-        a.history.redo(&mut a.doc);
-        a.history.redo(&mut a.doc);
+        a.session.history.redo(&mut a.session.doc);
+        a.session.history.redo(&mut a.session.doc);
         assert_eq!(a.mesh().positions, bent);
         assert_eq!(a.mesh().group_count(), groups + 1);
         // Saved in a project and opened again, the model and its tube come back exactly.
-        let back = a.doc.pack_copy().try_unpack().unwrap();
+        let back = a.session.doc.pack_copy().try_unpack().unwrap();
         assert_eq!((&back.mesh().positions, &back.mesh().indices, &back.mesh().groups), (&a.mesh().positions, &a.mesh().indices, &a.mesh().groups));
         // A tube can be divided like the rest of the model (closed, two triangles per edge).
         assert!(!a.mesh().edges_over_two_triangles());
         a.divide();
-        assert_eq!(a.doc.count(), 2);
+        assert_eq!(a.session.doc.count(), 2);
     }
 
     #[test]
@@ -15723,11 +15461,11 @@ mod curve_input_tests {
             let t = &a.mesh().positions[verts..];
             t.iter().map(|p| p.y).fold(f32::MIN, f32::max) - t.iter().map(|p| p.y).fold(f32::MAX, f32::min)
         };
-        let (thin, edits) = (width(&a), a.history.edits());
-        a.brush.radius = 0.1;
+        let (thin, edits) = (width(&a), a.session.history.edits());
+        a.session.brush.radius = 0.1;
         a.follow_tube_settings();
         assert!(width(&a) > thin * 1.6, "{} vs {thin}", width(&a));
-        assert_eq!(a.history.edits(), edits, "resizing is part of the same tube");
+        assert_eq!(a.session.history.edits(), edits, "resizing is part of the same tube");
         assert!(a.live_curve().is_some());
         a.workspace.tube_sides = 5;
         a.follow_tube_settings();
@@ -15735,14 +15473,14 @@ mod curve_input_tests {
         a.on_key(KeyCode::Escape);
         // A stroke that runs off the side of the model goes on at the depth it left.
         let start = a.mesh().vertex_count();
-        a.brush.radius = 0.05;
+        a.session.brush.radius = 0.05;
         drag(&mut a, centre + Vec2::new(0.0, 150.0), 700.0, true);
         let far = a.mesh().positions[start..].iter().map(|p| p.x).fold(f32::MIN, f32::max);
         assert!(far > 1.3, "the tube stops at the silhouette: {far}");
         // With symmetry a second tube on the other side, in the same polygroup.
         a.on_key(KeyCode::Escape);
         a.workspace.symmetry = true;
-        let plane = symmetry::MirrorPlane { axis: symmetry::Axis::X, at: a.doc.bounds().center().x };
+        let plane = symmetry::MirrorPlane { axis: symmetry::Axis::X, at: a.session.doc.bounds().center().x };
         let (start, groups) = (a.mesh().vertex_count(), a.mesh().group_count());
         drag(&mut a, centre + Vec2::new(60.0, -150.0), 120.0, true);
         let part = &a.mesh().positions[start..];
@@ -15755,10 +15493,10 @@ mod curve_input_tests {
     fn curve_tube_needs_a_subtool_without_levels() {
         let mut a = tube_app();
         a.divide();
-        let (verts, edits) = (a.mesh().vertex_count(), a.history.edits());
+        let (verts, edits) = (a.mesh().vertex_count(), a.session.history.edits());
         let c = a.project(Vec3::ZERO) - Vec2::new(100.0, 0.0);
         drag(&mut a, c, 200.0, true);
-        assert_eq!((a.mesh().vertex_count(), a.history.edits()), (verts, edits));
+        assert_eq!((a.mesh().vertex_count(), a.session.history.edits()), (verts, edits));
         assert!(a.curve.is_none() && a.curve_draw.is_none());
         assert!(a.status.contains("subdivision levels"));
     }
@@ -15773,8 +15511,8 @@ mod stroke_modifier_tests {
         app.workspace.assets = sculpt::StampSettings::default();
         app.camera.aspect = 1.6;
         app.canvas_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 1000.0));
-        app.workspace.select_brush(&mut app.brush, BrushKind::Draw);
-        app.brush.radius = 0.06;
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::Draw);
+        app.session.brush.radius = 0.06;
         app
     }
 
@@ -15785,7 +15523,7 @@ mod stroke_modifier_tests {
         for &p in path {
             app.cursor_moved(p, false);
         }
-        let dabs = app.stroke.as_ref().map_or(0, |s| s.dabs);
+        let dabs = app.session.stroke.as_ref().map_or(0, |s| s.dabs);
         app.left_release();
         dabs
     }
@@ -15796,9 +15534,9 @@ mod stroke_modifier_tests {
             .map(|k| {
                 let p = a.lerp(b, (k as f32 + 0.5) / n as f32);
                 let (o, d) = app.ray_at(p);
-                let hit = app.doc.mesh().raycast(o, d).unwrap();
+                let hit = app.session.doc.mesh().raycast(o, d).unwrap();
                 let v = (0..before.len()).min_by(|&x, &y| before[x].distance(hit.point).total_cmp(&before[y].distance(hit.point))).unwrap();
-                (app.doc.mesh().positions[v] - before[v]).length()
+                (app.session.doc.mesh().positions[v] - before[v]).length()
             })
             .collect()
     }
@@ -15808,14 +15546,14 @@ mod stroke_modifier_tests {
         let mut app = app();
         let c = app.project(Vec3::ZERO);
         let (a, b) = (c - Vec2::new(150.0, 0.0), c + Vec2::new(150.0, 0.0));
-        let before = app.doc.mesh().positions.clone();
+        let before = app.session.doc.mesh().positions.clone();
         // One big jump: before, a single dab at each end.
         let dabs = stroke(&mut app, a, &[b]);
         assert!(dabs > 10, "{dabs} dabs along the jump");
         let raised = raised_along(&app, &before, a, b, 12);
         assert!(raised.iter().all(|&h| h > 1e-4), "a continuous ridge: {raised:?}");
         // Wider spacing, fewer dabs over the same path.
-        app.history.undo(&mut app.doc);
+        app.session.history.undo(&mut app.session.doc);
         app.workspace.spacing = 0.6;
         let sparse = stroke(&mut app, a, &[b]);
         assert!(sparse * 3 < dabs, "{sparse} vs {dabs}");
@@ -15824,69 +15562,69 @@ mod stroke_modifier_tests {
     #[test]
     fn the_morph_brush_brings_back_the_stored_shape_and_switch_swaps_it() {
         let mut app = app();
-        app.brush.radius = 0.3;
+        app.session.brush.radius = 0.3;
         let c = app.project(Vec3::ZERO);
-        let original = app.doc.mesh().positions.clone();
+        let original = app.session.doc.mesh().positions.clone();
         // Without a target the Morph brush moves nothing.
-        app.workspace.select_brush(&mut app.brush, BrushKind::Morph);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::Morph);
         stroke(&mut app, c, &[c + Vec2::new(20.0, 0.0)]);
-        assert_eq!(app.doc.mesh().positions, original);
+        assert_eq!(app.session.doc.mesh().positions, original);
         // Store, sculpt, then brush back.
         app.store_morph_target();
-        app.workspace.select_brush(&mut app.brush, BrushKind::Inflate);
-        app.brush.strength = 1.0;
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::Inflate);
+        app.session.brush.strength = 1.0;
         for _ in 0..3 {
             stroke(&mut app, c, &[c + Vec2::new(30.0, 0.0), c - Vec2::new(30.0, 0.0)]);
         }
-        let off = |app: &App| app.doc.mesh().positions.iter().zip(&original).map(|(a, b)| a.distance(*b)).sum::<f32>();
+        let off = |app: &App| app.session.doc.mesh().positions.iter().zip(&original).map(|(a, b)| a.distance(*b)).sum::<f32>();
         let sculpted = off(&app);
         assert!(sculpted > 0.1);
-        let shaped = app.doc.mesh().positions.clone();
-        app.workspace.select_brush(&mut app.brush, BrushKind::Morph);
-        app.brush.strength = 1.0;
+        let shaped = app.session.doc.mesh().positions.clone();
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::Morph);
+        app.session.brush.strength = 1.0;
         for _ in 0..4 {
             stroke(&mut app, c, &[c + Vec2::new(30.0, 0.0), c - Vec2::new(30.0, 0.0)]);
         }
         assert!(off(&app) < sculpted * 0.3, "{} of {sculpted} left", off(&app));
         // Switch: the stored shape comes back exactly, the sculpt becomes the target; undo.
-        app.history.undo(&mut app.doc);
-        let before_switch = app.doc.mesh().positions.clone();
+        app.session.history.undo(&mut app.session.doc);
+        let before_switch = app.session.doc.mesh().positions.clone();
         app.switch_morph_target();
-        assert_eq!(app.doc.mesh().positions, original);
-        app.history.undo(&mut app.doc);
-        assert_eq!(app.doc.mesh().positions, before_switch);
+        assert_eq!(app.session.doc.mesh().positions, original);
+        app.session.history.undo(&mut app.session.doc);
+        assert_eq!(app.session.doc.mesh().positions, before_switch);
         assert_ne!(shaped, original);
     }
 
     #[test]
     fn drag_rect_sizes_one_stamp_and_drag_dot_slides_it() {
         let mut app = app();
-        app.brush.strength = 1.0;
+        app.session.brush.strength = 1.0;
         app.workspace.set_stroke_mode(BrushKind::Draw, "DragRect");
         assert_eq!(app.workspace.stroke_mode(BrushKind::Draw), "DragRect");
         let c = app.project(Vec3::ZERO);
-        let original = app.doc.mesh().positions.clone();
+        let original = app.session.doc.mesh().positions.clone();
         let raised_at = |app: &App, p: Vec2| {
             let (o, d) = app.ray_at(p);
-            let hit = app.doc.mesh().raycast(o, d).unwrap().point;
+            let hit = app.session.doc.mesh().raycast(o, d).unwrap().point;
             let v = (0..original.len()).min_by(|&a, &b| original[a].distance(hit).total_cmp(&original[b].distance(hit))).unwrap();
-            app.doc.mesh().positions[v].distance(original[v])
+            app.session.doc.mesh().positions[v].distance(original[v])
         };
         // Press, drag wide: the stamp reaches 60 px out; drag back in: only the middle stays.
         app.cursor_moved(c, false);
         app.left_press(false, false);
-        assert_eq!(app.doc.mesh().positions, original, "no stamp before the drag");
+        assert_eq!(app.session.doc.mesh().positions, original, "no stamp before the drag");
         app.cursor_moved(c + Vec2::new(120.0, 0.0), false);
         assert!(raised_at(&app, c + Vec2::new(0.0, 60.0)) > 1e-3);
         app.cursor_moved(c + Vec2::new(30.0, 0.0), false);
         assert!(raised_at(&app, c + Vec2::new(0.0, 60.0)) < 1e-6, "made again smaller, from the surface before");
         assert!(raised_at(&app, c) > 1e-4);
         app.left_release();
-        app.history.undo(&mut app.doc);
-        assert_eq!(app.doc.mesh().positions, original, "one undo step");
+        app.session.history.undo(&mut app.session.doc);
+        assert_eq!(app.session.doc.mesh().positions, original, "one undo step");
         // DragDot: the stamp slides with the pointer and sets where it is released.
         app.workspace.set_stroke_mode(BrushKind::Draw, "DragDot");
-        app.brush.radius = 0.15;
+        app.session.brush.radius = 0.15;
         app.cursor_moved(c, false);
         app.left_press(false, false);
         assert!(raised_at(&app, c) > 1e-4);
@@ -15902,31 +15640,31 @@ mod stroke_modifier_tests {
     fn edit_history_names_steps_and_jumps_back_and_forth() {
         let mut app = app();
         let c = app.project(Vec3::ZERO);
-        let mut states = vec![app.doc.mesh().positions.clone()];
+        let mut states = vec![app.session.doc.mesh().positions.clone()];
         for kind in [BrushKind::Draw, BrushKind::ClayBuildup, BrushKind::Inflate] {
-            app.workspace.select_brush(&mut app.brush, kind);
+            app.workspace.select_brush(&mut app.session.brush, kind);
             stroke(&mut app, c, &[c + Vec2::new(40.0, 10.0)]);
-            states.push(app.doc.mesh().positions.clone());
+            states.push(app.session.doc.mesh().positions.clone());
         }
         app.deform(Deform::Smooth, 30.0);
-        states.push(app.doc.mesh().positions.clone());
-        let (done, ahead) = app.history.names();
+        states.push(app.session.doc.mesh().positions.clone());
+        let (done, ahead) = app.session.history.names();
         assert_eq!(done, ["Draw", "Clay Buildup", "Inflate", "Smooth"]);
         assert!(ahead.is_empty());
         // Back to just after the first stroke, then forward two.
         app.history_jump(-3);
-        assert_eq!(app.doc.mesh().positions, states[1]);
-        let (done, ahead) = app.history.names();
+        assert_eq!(app.session.doc.mesh().positions, states[1]);
+        let (done, ahead) = app.session.history.names();
         assert_eq!((done.len(), ahead.iter().map(|s| s.as_str()).collect::<Vec<_>>()), (1, vec!["Clay Buildup", "Inflate", "Smooth"]));
         app.history_jump(2);
-        assert!(app.doc.mesh().positions.iter().zip(&states[3]).all(|(a, b)| a.distance(*b) < 1e-6));
+        assert!(app.session.doc.mesh().positions.iter().zip(&states[3]).all(|(a, b)| a.distance(*b) < 1e-6));
         // Past either end it stops there.
         app.history_jump(-10);
-        assert_eq!(app.doc.mesh().positions, states[0]);
+        assert_eq!(app.session.doc.mesh().positions, states[0]);
         // A new step drops the redo names.
         stroke(&mut app, c, &[c + Vec2::new(30.0, 0.0)]);
-        assert_eq!(app.history.names().0.len(), 1);
-        assert!(app.history.names().1.is_empty());
+        assert_eq!(app.session.history.names().0.len(), 1);
+        assert!(app.session.history.names().1.is_empty());
     }
 
     #[test]
@@ -15934,8 +15672,8 @@ mod stroke_modifier_tests {
         let mut app = app();
         app.on_key(KeyCode::KeyY);
         assert!(app.workspace.gizmo && app.workspace.mode == Mode::Move);
-        let before = app.doc.mesh().positions.clone();
-        let same = |app: &App| app.doc.mesh().positions.iter().zip(&before).all(|(p, q)| p.distance(*q) < 1e-5);
+        let before = app.session.doc.mesh().positions.clone();
+        let same = |app: &App| app.session.doc.mesh().positions.iter().zip(&before).all(|(p, q)| p.distance(*q) < 1e-5);
         let drag = |app: &mut App, from: Vec2, to: Vec2| {
             app.cursor_moved(from, false);
             app.left_press(false, false);
@@ -15952,9 +15690,9 @@ mod stroke_modifier_tests {
         let c = view.project(centre) + origin;
         // X arrow: the whole subtool moves along X, nothing else.
         drag(&mut app, c + (tip - c) * 0.8, c + (tip - c) * 1.3);
-        let d = app.doc.mesh().positions[0] - before[0];
+        let d = app.session.doc.mesh().positions[0] - before[0];
         assert!(d.x > 0.05 && d.y.abs() < 1e-4 && d.z.abs() < 1e-4, "{d:?}");
-        assert!(app.doc.mesh().positions.iter().zip(&before).all(|(p, q)| (*p - *q - d).length() < 1e-4));
+        assert!(app.session.doc.mesh().positions.iter().zip(&before).all(|(p, q)| (*p - *q - d).length() < 1e-4));
         app.history_jump(-1);
         assert!(same(&app));
         // Y ring: turns about Y through the centre.
@@ -15962,14 +15700,14 @@ mod stroke_modifier_tests {
         let ring = gizmo::ring(&view, &g, Some(1), gizmo::RING);
         let at = ring.iter().copied().find(|&p| gizmo::hit(&view, &g, p) == Some(gizmo::Handle::Rotate(1))).unwrap() + origin;
         drag(&mut app, at, at + Vec2::new(40.0, 0.0));
-        let ys: Vec<f32> = app.doc.mesh().positions.iter().map(|p| p.y).collect();
+        let ys: Vec<f32> = app.session.doc.mesh().positions.iter().map(|p| p.y).collect();
         assert!(ys.iter().zip(&before).all(|(y, q)| (y - q.y).abs() < 1e-4), "Y stays");
-        assert_ne!(app.doc.mesh().positions, before);
+        assert_ne!(app.session.doc.mesh().positions, before);
         app.history_jump(-1);
         // A press away from every handle leaves the model alone.
-        let undone = app.doc.mesh().positions.clone();
+        let undone = app.session.doc.mesh().positions.clone();
         drag(&mut app, c + Vec2::new(400.0, 300.0), c + Vec2::new(450.0, 320.0));
-        assert_eq!(app.doc.mesh().positions, undone);
+        assert_eq!(app.session.doc.mesh().positions, undone);
         assert!(same(&app));
         // The Y box dragged in squashes along Y only: a flattened sphere. (The press away
         // from the handles turned the view.)
@@ -15978,9 +15716,9 @@ mod stroke_modifier_tests {
         let c = view.project(centre) + origin;
         let tip = gizmo::arrow_tip(&view, &g, 0) + origin;
         let b = gizmo::axis_box(&view, &g, 1) + origin;
-        let size0 = app.doc.bounds().max - app.doc.bounds().min;
+        let size0 = app.session.doc.bounds().max - app.session.doc.bounds().min;
         drag(&mut app, b, b + (c - b).normalize() * 100.0);
-        let size1 = app.doc.bounds().max - app.doc.bounds().min;
+        let size1 = app.session.doc.bounds().max - app.session.doc.bounds().min;
         assert!((size1.y / size0.y - 0.5).abs() < 0.02 && (size1.x / size0.x - 1.0).abs() < 1e-3, "{size1} vs {size0}");
         app.history_jump(-1);
         assert!(same(&app));
@@ -16005,64 +15743,64 @@ mod stroke_modifier_tests {
     #[test]
     fn layers_record_scale_hide_delete_bake_and_undo() {
         let mut app = app();
-        assert!(app.doc.divide());
+        assert!(app.session.doc.divide());
         app.show_active_level();
         let c = app.project(Vec3::ZERO);
         let sculpt = |app: &mut App, kind: BrushKind| {
-            app.workspace.select_brush(&mut app.brush, kind);
-            app.brush.radius = 0.3;
-            app.brush.strength = 1.0;
+            app.workspace.select_brush(&mut app.session.brush, kind);
+            app.session.brush.radius = 0.3;
+            app.session.brush.strength = 1.0;
             stroke(app, c, &[c + Vec2::new(40.0, 0.0), c - Vec2::new(40.0, 0.0)]);
         };
-        let start = app.doc.mesh().positions.clone();
+        let start = app.session.doc.mesh().positions.clone();
         let near = |a: &[Vec3], b: &[Vec3]| a.iter().zip(b).all(|(p, q)| p.distance(*q) < 1e-4);
         // A new layer records what is sculpted.
         app.layer_op(LayerOp::New);
-        assert!(app.doc.layers.rec.is_some());
+        assert!(app.session.doc.layers.rec.is_some());
         sculpt(&mut app, BrushKind::Inflate);
-        let with_layer = app.doc.mesh().positions.clone();
+        let with_layer = app.session.doc.mesh().positions.clone();
         assert!(!near(&with_layer, &start));
         // Recording keeps the level; Divide waits for a bake.
         app.set_level(0);
-        assert_eq!(app.doc.active(), 1);
+        assert_eq!(app.session.doc.active(), 1);
         app.divide();
-        assert_eq!(app.doc.count(), 2);
+        assert_eq!(app.session.doc.count(), 2);
         // Intensity 0 takes it out, 0.5 halfway, then back to 1 as one undo step.
         app.layer_op(LayerOp::Intensity(0, 0.0));
-        assert!(near(&app.doc.mesh().positions, &start));
+        assert!(near(&app.session.doc.mesh().positions, &start));
         app.layer_op(LayerOp::Intensity(0, 1.0));
         app.layer_op(LayerOp::IntensityDone(0, 1.0));
-        assert!(near(&app.doc.mesh().positions, &with_layer));
+        assert!(near(&app.session.doc.mesh().positions, &with_layer));
         // Stop recording; a stroke now is not in the layer.
         app.layer_op(LayerOp::Rec(0));
-        assert!(app.doc.layers.rec.is_none());
+        assert!(app.session.doc.layers.rec.is_none());
         sculpt(&mut app, BrushKind::Draw);
-        let both = app.doc.mesh().positions.clone();
+        let both = app.session.doc.mesh().positions.clone();
         // Hide: only the layer's part goes.
         app.layer_op(LayerOp::Eye(0));
-        let hidden = app.doc.mesh().positions.clone();
+        let hidden = app.session.doc.mesh().positions.clone();
         assert!(!near(&hidden, &both) && !near(&hidden, &start));
         app.layer_op(LayerOp::Eye(0));
-        assert!(near(&app.doc.mesh().positions, &both));
+        assert!(near(&app.session.doc.mesh().positions, &both));
         // Delete takes it out; undo brings it back.
         app.layer_op(LayerOp::Delete(0));
-        assert!(near(&app.doc.mesh().positions, &hidden) && app.doc.layers.list.is_empty());
+        assert!(near(&app.session.doc.mesh().positions, &hidden) && app.session.doc.layers.list.is_empty());
         app.history_jump(-1);
-        assert!(near(&app.doc.mesh().positions, &both) && app.doc.layers.list.len() == 1);
+        assert!(near(&app.session.doc.mesh().positions, &both) && app.session.doc.layers.list.len() == 1);
         // Bake keeps the shape and removes the layer; undo, then hiding still works.
         app.layer_op(LayerOp::Bake(0));
-        assert!(near(&app.doc.mesh().positions, &both) && app.doc.layers.list.is_empty());
+        assert!(near(&app.session.doc.mesh().positions, &both) && app.session.doc.layers.list.is_empty());
         app.history_jump(-1);
         app.layer_op(LayerOp::Eye(0));
-        assert!(near(&app.doc.mesh().positions, &hidden));
+        assert!(near(&app.session.doc.mesh().positions, &hidden));
         app.layer_op(LayerOp::Eye(0));
         // Parking the subtool keeps its layers.
         app.append_primitive();
         app.select_subtool(0);
-        assert_eq!(app.doc.layers.list.len(), 1);
-        assert!(near(&app.doc.mesh().positions, &both));
+        assert_eq!(app.session.doc.layers.list.len(), 1);
+        assert!(near(&app.session.doc.mesh().positions, &both));
         // Edit › History names the steps.
-        assert!(app.history.names().0.iter().any(|n| n == "New layer"));
+        assert!(app.session.history.names().0.iter().any(|n| n == "New layer"));
     }
 
     #[test]
@@ -16071,37 +15809,37 @@ mod stroke_modifier_tests {
         let c = app.project(Vec3::ZERO);
         app.store_morph_target();
         app.layer_op(LayerOp::New);
-        app.workspace.select_brush(&mut app.brush, BrushKind::Inflate);
-        app.brush.radius = 0.3;
-        app.brush.strength = 1.0;
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::Inflate);
+        app.session.brush.radius = 0.3;
+        app.session.brush.strength = 1.0;
         stroke(&mut app, c, &[c + Vec2::new(40.0, 0.0)]);
         app.layer_op(LayerOp::Intensity(0, 0.7));
-        let shaped = app.doc.mesh().positions.clone();
+        let shaped = app.session.doc.mesh().positions.clone();
         // Save while still recording: what was sculpted is folded in first.
-        let bytes = { app.doc.freeze_layers(); app.project_bytes() };
+        let bytes = { app.session.doc.freeze_layers(); app.project_bytes() };
         let dir = std::env::temp_dir().join(format!("klay-v5-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("v5.klay");
         std::fs::write(&path, &bytes).unwrap();
         let mut other = App::new(10, false, usize::MAX);
         other.open_project(path.to_str().unwrap());
-        assert_eq!(other.doc.mesh().positions, shaped);
-        assert_eq!(other.doc.layers.list.len(), 1);
-        assert!(other.doc.layers.rec.is_none(), "recording is not saved");
-        assert!((other.doc.layers.list[0].intensity - 0.7).abs() < 1e-6);
+        assert_eq!(other.session.doc.mesh().positions, shaped);
+        assert_eq!(other.session.doc.layers.list.len(), 1);
+        assert!(other.session.doc.layers.rec.is_none(), "recording is not saved");
+        assert!((other.session.doc.layers.list[0].intensity - 0.7).abs() < 1e-6);
         assert!(other.morph_target().is_some());
         // The loaded layer still works: hiding it takes its part out.
         other.layer_op(LayerOp::Eye(0));
-        assert_ne!(other.doc.mesh().positions, shaped);
+        assert_ne!(other.session.doc.mesh().positions, shaped);
         // Version 6: boolean operations, the active subtool's and a parked one's.
         let (p, i) = cube_sphere(6, 0.3);
         app.insert_after_active(vec![("Cutter".into(), SculptMesh::from_raw(p, i))]);
-        app.subtools[0].boolean = boolean::BoolOp::Intersect;
-        app.subtools[1].boolean = boolean::BoolOp::Subtract;
+        app.session.subtools[0].boolean = boolean::BoolOp::Intersect;
+        app.session.subtools[1].boolean = boolean::BoolOp::Subtract;
         std::fs::write(&path, app.project_bytes()).unwrap();
         let mut third = App::new(10, false, usize::MAX);
         third.open_project(path.to_str().unwrap());
-        let ops: Vec<boolean::BoolOp> = third.subtools.iter().map(|t| t.boolean).collect();
+        let ops: Vec<boolean::BoolOp> = third.session.subtools.iter().map(|t| t.boolean).collect();
         assert_eq!(ops, [boolean::BoolOp::Intersect, boolean::BoolOp::Subtract]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -16111,9 +15849,9 @@ mod stroke_modifier_tests {
         use std::io::Write;
         let mut app = app();
         let path = std::env::temp_dir().join(format!("klay-update-cage-{}.obj", std::process::id()));
-        let before = app.subtools[0].id;
+        let before = app.session.subtools[0].id;
         let mut obj = Vec::new();
-        app.doc.write_obj(&mut obj, "Cage", 0, 0).unwrap();
+        app.session.doc.write_obj(&mut obj, "Cage", 0, 0).unwrap();
         let source = String::from_utf8(obj).unwrap();
         let mut edited = Vec::new();
         let translation = Vec3::new(0.15, -0.10, 0.20);
@@ -16127,17 +15865,17 @@ mod stroke_modifier_tests {
             }
         }
         std::fs::write(&path, edited).unwrap();
-        assert!(app.doc.divide());
+        assert!(app.session.doc.divide());
         let mut target = app.mesh().positions.clone();
         target[0] += Vec3::Y * 0.25;
         app.reshape_shown("Detail", &target);
         app.update_obj(&path);
         app.poll_geo(true);
-        assert_eq!(app.subtools.len(), 1);
-        assert_eq!(app.subtools[0].id, before);
-        assert_eq!(app.doc.active(), 1);
+        assert_eq!(app.session.subtools.len(), 1);
+        assert_eq!(app.session.subtools[0].id, before);
+        assert_eq!(app.session.doc.active(), 1);
         assert!(app.mesh().positions.iter().zip(&target).all(|(a, b)| a.distance(*b + translation) < 1e-5));
-        app.history.undo(&mut app.doc);
+        app.session.history.undo(&mut app.session.doc);
         assert_eq!(app.mesh().positions, target);
 
         let (p, i) = cube_sphere(9, 1.0);
@@ -16147,11 +15885,11 @@ mod stroke_modifier_tests {
         std::fs::write(&path, obj).unwrap();
         app.update_obj(&path);
         app.poll_geo(true);
-        assert_eq!(app.subtools[0].id, before);
-        assert_eq!(app.doc.base_mesh().vertex_count(), different.vertex_count());
-        assert_eq!(app.doc.top(), 1);
-        assert!(app.mesh().positions.iter().zip(app.doc.smooth_top()).any(|(a, b)| a.distance(b) > 1e-4));
-        app.history.undo(&mut app.doc);
+        assert_eq!(app.session.subtools[0].id, before);
+        assert_eq!(app.session.doc.base_mesh().vertex_count(), different.vertex_count());
+        assert_eq!(app.session.doc.top(), 1);
+        assert!(app.mesh().positions.iter().zip(app.session.doc.smooth_top()).any(|(a, b)| a.distance(b) > 1e-4));
+        app.session.history.undo(&mut app.session.doc);
         assert_eq!(app.mesh().positions, target);
         std::fs::remove_file(path).unwrap();
     }
@@ -16162,30 +15900,30 @@ mod stroke_modifier_tests {
         app.divide();
         let n = app.mesh().vertex_count();
         app.layer_op(LayerOp::New);
-        app.doc.mesh_mut().colors = vec![[160, 90, 40, 180]; n];
+        app.session.doc.mesh_mut().colors = vec![[160, 90, 40, 180]; n];
         let mut masked = vec![0; n];
         masked[0] = 190;
-        mask::replace(app.doc.mesh_mut(), masked.clone());
+        mask::replace(app.session.doc.mesh_mut(), masked.clone());
         app.layer_op(LayerOp::Rec(0));
-        app.subtools[0].folder = "Head".into();
+        app.session.subtools[0].folder = "Head".into();
         app.save_selection_set("Face".into());
         app.layer_op(LayerOp::Intensity(0, 2.0));
         assert_eq!(app.mesh().mask[0], 255);
-        app.doc.set_active(0);
-        app.doc.set_active(1);
+        app.session.doc.set_active(0);
+        app.session.doc.set_active(1);
         assert_eq!(app.mesh().mask[0], 255);
         app.duplicate_subtool();
-        let other = app.subtools[1].bounds.min;
-        app.subtools[1].transpose_selected = true;
+        let other = app.session.subtools[1].bounds.min;
+        app.session.subtools[1].transpose_selected = true;
         app.apply_gizmo_selection(Affine::translation(Vec3::X));
-        assert!(app.subtools[1].bounds.min.distance(other + Vec3::X) < 1e-5);
+        assert!(app.session.subtools[1].bounds.min.distance(other + Vec3::X) < 1e-5);
         let path = std::env::temp_dir().join(format!("klay-production-layers-{}.klay", std::process::id()));
         std::fs::write(&path, app.project_bytes()).unwrap();
         let mut fresh = App::new(8, false, 200_000);
         fresh.load_project(path.to_str().unwrap()).unwrap();
-        assert_eq!(fresh.subtools[0].folder, "Head");
-        assert_eq!(fresh.subtools[1].folder, "Head");
-        assert_eq!(fresh.subtools[0].sets[0].name, "Face");
+        assert_eq!(fresh.session.subtools[0].folder, "Head");
+        assert_eq!(fresh.session.subtools[1].folder, "Head");
+        assert_eq!(fresh.session.subtools[0].sets[0].name, "Face");
         fresh.layer_op(LayerOp::Eye(0));
         assert!(fresh.mesh().colors.iter().all(|c| *c == [0; 4]));
         assert!(fresh.mesh().mask.iter().all(|&m| m == 0));
@@ -16194,7 +15932,7 @@ mod stroke_modifier_tests {
         fresh.layer_op(LayerOp::Intensity(0, 1.0));
         assert_eq!(fresh.mesh().mask, masked);
         assert_eq!(fresh.mesh().colors[0], [160, 90, 40, 180]);
-        mask::replace(fresh.doc.mesh_mut(), Vec::new());
+        mask::replace(fresh.session.doc.mesh_mut(), Vec::new());
         fresh.restore_selection_set(0, selection_set::Channel::Mask);
         assert_eq!(fresh.mesh().mask, masked);
         std::fs::remove_file(path).unwrap();
@@ -16210,17 +15948,17 @@ mod stroke_modifier_tests {
         app.cursor_moved(c, false);
         app.left_press(false, false);
         app.cursor_moved(c + Vec2::new(40.0, 20.0), false);
-        assert_eq!(app.stroke.as_ref().unwrap().dabs, 1);
+        assert_eq!(app.session.stroke.as_ref().unwrap().dabs, 1);
         assert!(app.workspace.lazy_line.is_some(), "the string is drawn");
         // Pulled 200 px, it follows to 60 px behind the cursor.
         app.cursor_moved(c + Vec2::new(200.0, 0.0), false);
-        let lazy = app.lazy_point.unwrap();
+        let lazy = app.session.lazy_point.unwrap();
         assert!((app.cursor.distance(lazy) - 60.0).abs() < 1e-3);
         let brush = app.project(app.hover.unwrap());
         assert!(brush.distance(lazy) < 2.0, "the brush is at the lazy point: {brush:?} {lazy:?}");
-        assert!(app.stroke.as_ref().unwrap().dabs > 5);
+        assert!(app.session.stroke.as_ref().unwrap().dabs > 5);
         app.left_release();
-        assert!(app.workspace.lazy_line.is_none() && app.lazy_point.is_none());
+        assert!(app.workspace.lazy_line.is_none() && app.session.lazy_point.is_none());
         // L toggles it (ZBrush).
         app.on_key(KeyCode::KeyL);
         assert!(!app.workspace.lazy_mouse);

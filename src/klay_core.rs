@@ -27,6 +27,7 @@ pub mod gizmo;
 pub mod insert_mesh;
 pub mod jobs;
 pub mod sculptris;
+pub mod session;
 pub mod spotlight;
 pub mod reference;
 pub mod fx;

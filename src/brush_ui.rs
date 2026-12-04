@@ -1314,7 +1314,7 @@ mod tests {
     fn held_ctrl_and_shift_show_the_brush_they_stroke_with() {
         use winit::keyboard::ModifiersState;
         let mut app = app("held");
-        app.workspace.select_brush(&mut app.brush, BrushKind::Clay);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::Clay);
         app.workspace.mask_brush = BrushKind::MaskLasso;
         let count = |app: &mut crate::App, m: ModifiersState, text: &str| {
             app.modifiers = m;
@@ -1324,8 +1324,8 @@ mod tests {
         let plain = count(&mut app, ModifiersState::empty(), "Mask Lasso");
         let ctrl = count(&mut app, ModifiersState::CONTROL, "Mask Lasso");
         assert!(ctrl > plain, "Ctrl shows the mask brush: {ctrl} vs {plain}");
-        assert_eq!(app.brush.kind, BrushKind::Clay, "only shown, the brush stays");
-        assert!(app.brush.sculpt && !app.workspace.brush_ui.palette_masks);
+        assert_eq!(app.session.brush.kind, BrushKind::Clay, "only shown, the brush stays");
+        assert!(app.session.brush.sculpt && !app.workspace.brush_ui.palette_masks);
         // Shift shows Smooth; Ctrl + Shift (selection) and Alt show the brush itself.
         let plain = count(&mut app, ModifiersState::empty(), "Smooth");
         assert!(count(&mut app, ModifiersState::SHIFT, "Smooth") > plain);
@@ -1336,18 +1336,18 @@ mod tests {
         // A mask brush picked while Ctrl is held becomes the Ctrl mask brush.
         app.modifiers = ModifiersState::CONTROL;
         app.workspace.held_brush = app.held_brush();
-        let held = app.workspace.begin_held_brush(&mut app.brush);
-        assert_eq!(app.brush.kind, BrushKind::MaskLasso);
-        app.workspace.select_brush(&mut app.brush, BrushKind::MaskCircle);
-        app.workspace.end_held_brush(&mut app.brush, held);
-        assert_eq!((app.brush.kind, app.workspace.mask_brush), (BrushKind::Clay, BrushKind::MaskCircle));
+        let held = app.workspace.begin_held_brush(&mut app.session.brush);
+        assert_eq!(app.session.brush.kind, BrushKind::MaskLasso);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::MaskCircle);
+        app.workspace.end_held_brush(&mut app.session.brush, held);
+        assert_eq!((app.session.brush.kind, app.workspace.mask_brush), (BrushKind::Clay, BrushKind::MaskCircle));
         // Any other brush picked meanwhile becomes the brush.
-        let held = app.workspace.begin_held_brush(&mut app.brush);
-        app.workspace.select_brush(&mut app.brush, BrushKind::Pinch);
-        app.workspace.end_held_brush(&mut app.brush, held);
-        assert_eq!(app.brush.kind, BrushKind::Pinch);
+        let held = app.workspace.begin_held_brush(&mut app.session.brush);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::Pinch);
+        app.workspace.end_held_brush(&mut app.session.brush, held);
+        assert_eq!(app.session.brush.kind, BrushKind::Pinch);
         // A shape tool or mask keeps its own brush under Shift (Shift snaps or smooths the mask).
-        app.workspace.select_brush(&mut app.brush, BrushKind::ClipLine);
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::ClipLine);
         app.modifiers = ModifiersState::SHIFT;
         assert_eq!(app.held_brush(), None);
         app.modifiers = ModifiersState::CONTROL;
@@ -1357,22 +1357,22 @@ mod tests {
     fn draw_settings_follow_the_brush_and_draw_size_is_shared() {
         let mut app = app("per-brush");
         let ws = &mut app.workspace;
-        ws.select_brush(&mut app.brush, BrushKind::Draw);
-        (app.brush.strength, app.brush.focal_shift, app.brush.rgb_intensity, ws.subtract) = (0.3, 40.0, 0.6, true);
-        app.brush.radius = 0.7;
-        ws.select_brush(&mut app.brush, BrushKind::ClayBuildup);
+        ws.select_brush(&mut app.session.brush, BrushKind::Draw);
+        (app.session.brush.strength, app.session.brush.focal_shift, app.session.brush.rgb_intensity, ws.subtract) = (0.3, 40.0, 0.6, true);
+        app.session.brush.radius = 0.7;
+        ws.select_brush(&mut app.session.brush, BrushKind::ClayBuildup);
         let fresh = DrawSettings::default_for(BrushKind::ClayBuildup);
-        assert_eq!(ws.settings_of(&app.brush, BrushKind::ClayBuildup), fresh);
-        assert_eq!(app.brush.radius, 0.7, "Draw Size is shared");
-        app.brush.strength = 0.2;
-        ws.select_brush(&mut app.brush, BrushKind::Draw);
-        assert_eq!((app.brush.strength, app.brush.focal_shift, app.brush.rgb_intensity, ws.subtract), (0.3, 40.0, 0.6, true));
-        assert_eq!(ws.settings_of(&app.brush, BrushKind::ClayBuildup).strength, 0.2);
+        assert_eq!(ws.settings_of(&app.session.brush, BrushKind::ClayBuildup), fresh);
+        assert_eq!(app.session.brush.radius, 0.7, "Draw Size is shared");
+        app.session.brush.strength = 0.2;
+        ws.select_brush(&mut app.session.brush, BrushKind::Draw);
+        assert_eq!((app.session.brush.strength, app.session.brush.focal_shift, app.session.brush.rgb_intensity, ws.subtract), (0.3, 40.0, 0.6, true));
+        assert_eq!(ws.settings_of(&app.session.brush, BrushKind::ClayBuildup).strength, 0.2);
         // ZBrush starts Smooth and the mask brushes at full intensity.
-        ws.select_brush(&mut app.brush, BrushKind::Smooth);
-        assert_eq!((app.brush.strength, ws.subtract), (1.0, false));
-        ws.select_brush(&mut app.brush, BrushKind::MaskLasso);
-        assert_eq!(app.brush.strength, 1.0);
+        ws.select_brush(&mut app.session.brush, BrushKind::Smooth);
+        assert_eq!((app.session.brush.strength, ws.subtract), (1.0, false));
+        ws.select_brush(&mut app.session.brush, BrushKind::MaskLasso);
+        assert_eq!(app.session.brush.strength, 1.0);
         assert_eq!(fresh.strength, Brush::default().strength);
     }
 
@@ -1380,23 +1380,23 @@ mod tests {
     fn holding_shift_shows_and_sets_smooths_own_z_intensity() {
         use winit::keyboard::ModifiersState;
         let mut app = app("held-intensity");
-        app.workspace.select_brush(&mut app.brush, BrushKind::Clay);
-        app.brush.strength = 0.25;
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::Clay);
+        app.session.brush.strength = 0.25;
         app.modifiers = ModifiersState::SHIFT;
         app.workspace.held_brush = app.held_brush();
         // While Shift is held the panels edit Smooth (the slider writes the live value).
-        let held = app.workspace.begin_held_brush(&mut app.brush);
-        assert_eq!((app.brush.kind, app.brush.strength), (BrushKind::Smooth, 1.0));
-        app.brush.strength = 0.4;
-        app.workspace.end_held_brush(&mut app.brush, held);
-        assert_eq!((app.brush.kind, app.brush.strength), (BrushKind::Clay, 0.25));
+        let held = app.workspace.begin_held_brush(&mut app.session.brush);
+        assert_eq!((app.session.brush.kind, app.session.brush.strength), (BrushKind::Smooth, 1.0));
+        app.session.brush.strength = 0.4;
+        app.workspace.end_held_brush(&mut app.session.brush, held);
+        assert_eq!((app.session.brush.kind, app.session.brush.strength), (BrushKind::Clay, 0.25));
         assert_eq!(app.effective_brush().strength, 0.4, "Shift strokes with Smooth's own");
         // A whole UI frame with Shift held leaves the brush as it was.
         frame(&mut app, Vec::new());
         app.modifiers = ModifiersState::empty();
-        assert_eq!((app.brush.kind, app.brush.strength), (BrushKind::Clay, 0.25));
-        app.workspace.select_brush(&mut app.brush, BrushKind::Smooth);
-        assert_eq!(app.brush.strength, 0.4);
+        assert_eq!((app.session.brush.kind, app.session.brush.strength), (BrushKind::Clay, 0.25));
+        app.workspace.select_brush(&mut app.session.brush, BrushKind::Smooth);
+        assert_eq!(app.session.brush.strength, 0.4);
     }
 
     #[test]
@@ -1514,7 +1514,7 @@ mod tests {
             .map(|(_, n)| n)
             .expect("a brush tile in the grid");
         let at = text(&out, &name, |p| p.x > 330.0 && p.y > 450.0);
-        let before = a.brush.kind;
+        let before = a.session.brush.kind;
         let press = |pressed| egui::Event::PointerButton {
             pos: at,
             button: egui::PointerButton::Primary,
@@ -1537,7 +1537,7 @@ mod tests {
         let out = frame(&mut a, vec![]);
         let after = text(&out, &name, |p| p.x > 330.0 && p.y > 100.0);
         assert!(after.y < at.y - 100.0, "{at:?} -> {after:?}");
-        assert_eq!(a.brush.kind, before);
+        assert_eq!(a.session.brush.kind, before);
         assert!(a.workspace.brush_catalog_open());
     }
     #[test]
@@ -1556,14 +1556,14 @@ mod tests {
         assert!(out.shapes.iter().all(|s| !matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "ST")));
         frame(&mut a, vec![key(egui::Key::S)]);
         assert!(!a.workspace.brush_catalog_open());
-        assert_eq!(a.brush.kind, BrushKind::DamStandard);
+        assert_eq!(a.session.brush.kind, BrushKind::DamStandard);
         // Backspace takes the first letter back; a letter no code starts with is ignored.
         a.on_key(KeyCode::KeyB);
         frame(&mut a, vec![]);
         frame(&mut a, vec![key(egui::Key::C), key(egui::Key::Backspace), key(egui::Key::X)]);
         assert_eq!(a.workspace.brush_ui.code, None);
         frame(&mut a, vec![key(egui::Key::M), key(egui::Key::P)]);
-        assert_eq!(a.brush.kind, BrushKind::MaskPen);
+        assert_eq!(a.session.brush.kind, BrushKind::MaskPen);
         assert!(!a.workspace.brush_catalog_open());
     }
     #[test]
@@ -1571,25 +1571,25 @@ mod tests {
         let mut a = app("fill-color");
         let color = [36, 112, 206];
         a.workspace.color = PickerColor::from_srgb(color);
-        let mut mask = vec![0; a.doc.mesh().vertex_count()];
+        let mut mask = vec![0; a.session.doc.mesh().vertex_count()];
         mask[0] = 255;
-        crate::mask::replace(a.doc.mesh_mut(), mask);
+        crate::mask::replace(a.session.doc.mesh_mut(), mask);
         a.workspace.open_quick_menu(pos2(900.0, 300.0), true);
         frame(&mut a, vec![]);
         let out = frame(&mut a, vec![]);
         let fill = text(&out, "Fill Color", |_| true);
         click(&mut a, fill + vec2(8.0, 5.0));
-        assert_eq!(a.doc.mesh().colors[0], [0; 4]);
-        assert!(a.doc.mesh().colors[1..].iter().all(|&c| c == [36, 112, 206, 255]));
+        assert_eq!(a.session.doc.mesh().colors[0], [0; 4]);
+        assert!(a.session.doc.mesh().colors[1..].iter().all(|&c| c == [36, 112, 206, 255]));
         a.history_jump(-1);
-        assert!(a.doc.mesh().colors.iter().all(|&c| c == [0; 4]));
+        assert!(a.session.doc.mesh().colors.iter().all(|&c| c == [0; 4]));
     }
 
     #[test]
     fn double_click_renames_a_parked_subtool_and_the_name_is_saved() {
         let mut a = app("rename-subtool");
         a.append_primitive();
-        let name = a.subtools[0].name.clone();
+        let name = a.session.subtools[0].name.clone();
         a.workspace.open_menu("Mesh");
         frame(&mut a, vec![]);
         let out = frame(&mut a, vec![]);
@@ -1598,7 +1598,7 @@ mod tests {
         click(&mut a, row);
         assert!(a.workspace.rename_subtool.is_some());
         frame(&mut a, vec![egui::Event::Text("Body Base".to_owned()), key(egui::Key::Enter)]);
-        assert_eq!(a.subtools[0].name, "Body Base");
+        assert_eq!(a.session.subtools[0].name, "Body Base");
         let bytes = a.project_bytes();
         let saved = crate::project::read_from(bytes.as_slice(), bytes.len() as u64).unwrap();
         assert_eq!(saved.tools[0].name, "Body Base");
@@ -1631,9 +1631,9 @@ mod tests {
             .unwrap();
         assert!(hex.x < size.x);
         click(&mut a, focal + vec2(235.0, 7.0));
-        assert!(a.brush.focal_shift > 20.0);
+        assert!(a.session.brush.focal_shift > 20.0);
         click(&mut a, rgb + vec2(80.0, 7.0));
-        assert!(a.brush.rgb_intensity > 0.1 && a.brush.rgb_intensity < 0.6);
+        assert!(a.session.brush.rgb_intensity > 0.1 && a.session.brush.rgb_intensity < 0.6);
         let sv = out.shapes.iter().find_map(|s| match &s.shape {
             egui::Shape::Rect(rect)
                 if rect.rect.size() == Vec2::splat(172.0) && rect.brush.is_some() =>
@@ -1644,7 +1644,7 @@ mod tests {
         }).expect("textured saturation/value square");
         click(&mut a, sv.left_bottom() + vec2(sv.width() / 3.0, 15.0));
         click(&mut a, sv.center());
-        assert_eq!(a.brush.color, [64, 128, 64]);
+        assert_eq!(a.session.brush.color, [64, 128, 64]);
         let out = frame(&mut a, vec![]);
         text(&out, "#408040", |p| p.x < size.x && p.y > 250.0);
     }
@@ -1654,13 +1654,13 @@ mod tests {
         let mut a = app("catalog");
         a.on_key(KeyCode::KeyB);
         assert!(a.workspace.brush_catalog_open());
-        let before = a.doc.mesh().positions.clone();
+        let before = a.session.doc.mesh().positions.clone();
         a.on_key(KeyCode::KeyD);
         a.left_press(false, false);
         assert!(a.pending_level.is_none());
-        assert!(a.stroke.is_none());
+        assert!(a.session.stroke.is_none());
         assert!(a.nav.is_none());
-        assert_eq!(a.doc.mesh().positions, before);
+        assert_eq!(a.session.doc.mesh().positions, before);
         frame(&mut a, vec![]);
         let out = frame(&mut a, vec![]);
         // The catalog's tile (the catalog's grid is clipped to its wide scroll area, the
@@ -1674,13 +1674,13 @@ mod tests {
             })
             .expect("Dam Standard in the catalog");
         click(&mut a, at + vec2(5.0, 4.0));
-        assert_eq!(a.brush.kind, BrushKind::DamStandard);
+        assert_eq!(a.session.brush.kind, BrushKind::DamStandard);
         assert!(!a.workspace.brush_catalog_open());
-        a.workspace.select_brush(&mut a.brush, BrushKind::Paint);
-        assert!(a.brush.paint && !a.brush.sculpt);
+        a.workspace.select_brush(&mut a.session.brush, BrushKind::Paint);
+        assert!(a.session.brush.paint && !a.session.brush.sculpt);
         a.on_key(KeyCode::Digit7);
-        assert_eq!(a.brush.kind, BrushKind::Pinch);
-        assert!(a.brush.sculpt && !a.brush.paint);
+        assert_eq!(a.session.brush.kind, BrushKind::Pinch);
+        assert!(a.session.brush.sculpt && !a.session.brush.paint);
     }
 
     #[test]
@@ -1749,7 +1749,7 @@ mod tests {
         );
         let snake = text(&out, "Snake Hook", |p| p.x < 200.0);
         click(&mut a, snake + vec2(6.0, 3.0));
-        assert_eq!(a.brush.kind, BrushKind::SnakeHook);
+        assert_eq!(a.session.brush.kind, BrushKind::SnakeHook);
         let out = frame(&mut a, vec![]);
         let button = text(
             &out,
@@ -1770,19 +1770,19 @@ mod tests {
         let out = frame(&mut a, vec![]);
         let rect = text(&out, "Mask Rect", |p| p.x < 200.0);
         click(&mut a, rect + vec2(4.0, 3.0));
-        assert_eq!(a.brush.kind, BrushKind::MaskRect);
+        assert_eq!(a.session.brush.kind, BrushKind::MaskRect);
         assert_eq!(a.workspace.mask_brush, BrushKind::MaskRect);
-        assert!(!a.brush.paint);
-        a.workspace.select_brush(&mut a.brush, BrushKind::Draw);
+        assert!(!a.session.brush.paint);
+        a.workspace.select_brush(&mut a.session.brush, BrushKind::Draw);
         assert_eq!(a.workspace.mask_brush, BrushKind::MaskRect);
-        assert!(a.brush.sculpt);
+        assert!(a.session.brush.sculpt);
         a.workspace.open_brush_catalog(pos2(500.0, 100.0));
         a.workspace.brush_ui.search = "Layer".into();
         frame(&mut a, vec![]);
         let out = frame(&mut a, vec![]);
         let layer = text(&out, "Layer", |p| p.x > 300.0 && p.y > 200.0);
         click(&mut a, layer + vec2(4.0, 3.0));
-        assert_eq!(a.brush.kind, BrushKind::Layer);
+        assert_eq!(a.session.brush.kind, BrushKind::Layer);
     }
 }
 

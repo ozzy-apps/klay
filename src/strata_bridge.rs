@@ -206,10 +206,10 @@ fn deliver(path: &std::path::Path, update_only: bool) -> Result<usize, String> {
 }
 impl crate::App {
     fn strata_ids(&self) -> Vec<u64> {
-        self.subtools
+        self.session.subtools
             .iter()
             .enumerate()
-            .filter(|(i, t)| *i == self.active_tool || (self.workspace.strata_visible && t.visible))
+            .filter(|(i, t)| *i == self.session.active_tool || (self.workspace.strata_visible && t.visible))
             .map(|(_, t)| t.id)
             .collect()
     }
@@ -271,14 +271,14 @@ impl crate::App {
                 .get(id)
                 .copied()
                 .unwrap_or(request.conversion);
-            let (level, geometry) = if i == self.active_tool {
-                let m = self.doc.mesh();
+            let (level, geometry) = if i == self.session.active_tool {
+                let m = self.session.doc.mesh();
                 if m.positions.len() > wire::MAX_VERTICES
                     || m.indices.len() / 3 > wire::MAX_TRIANGLES
                 {
                     return Err("Choose a lower shown subdivision level (bridge limit: 500,000 vertices / triangles)".into());
                 }
-                (self.doc.active(), Geometry::Ready(mesh_snapshot(m)))
+                (self.session.doc.active(), Geometry::Ready(mesh_snapshot(m)))
             } else {
                 let p = tool.parked.as_ref().ok_or("Missing parked subtool")?;
                 let level = p.packed.active();
@@ -357,10 +357,10 @@ mod tests {
         let mut app = crate::App::new(4, false, 64 << 20);
         app.automated = true;
         app.append_primitive();
-        let ids = app.subtools.iter().map(|t| t.id).collect::<Vec<_>>();
-        let active = app.active_tool;
-        let before = app.doc.mesh().positions.clone();
-        let history = app.history.bytes();
+        let ids = app.session.subtools.iter().map(|t| t.id).collect::<Vec<_>>();
+        let active = app.session.active_tool;
+        let before = app.session.doc.mesh().positions.clone();
+        let history = app.session.history.bytes();
         let request = Request {
             ids,
             update_only: false,
@@ -376,11 +376,11 @@ mod tests {
             meshes[active].positions,
             before.iter().map(|p| p.to_array()).collect::<Vec<_>>()
         );
-        assert_eq!(app.doc.mesh().positions, before);
-        assert_eq!(app.active_tool, active);
-        assert_eq!(app.history.bytes(), history);
+        assert_eq!(app.session.doc.mesh().positions, before);
+        assert_eq!(app.session.active_tool, active);
+        assert_eq!(app.session.history.bytes(), history);
         assert!(
-            app.subtools
+            app.session.subtools
                 .iter()
                 .enumerate()
                 .all(|(i, t)| i == active || t.parked.is_some())
@@ -390,7 +390,7 @@ mod tests {
     fn link_scale_is_locked_and_new_projects_do_not_reuse_identity() {
         let mut app = crate::App::new(3, false, 32 << 20);
         app.automated = true;
-        let id = app.subtools[0].id;
+        let id = app.session.subtools[0].id;
         let conversion = Conversion {
             mm: 10.,
             z_up: true,
@@ -422,10 +422,10 @@ pub fn self_test() {
     app.automated = true;
     app.workspace.layout.print.scale = 25.;
     app.workspace.layout.print.z_up = true;
-    let id = app.subtools[0].id;
+    let id = app.session.subtools[0].id;
     for update_only in [false, true] {
         if update_only {
-            app.doc.mesh_mut().positions[0].x += 0.1;
+            app.session.doc.mesh_mut().positions[0].x += 0.1;
             app.workspace.layout.print.scale = 999.;
         }
         app.request_strata(update_only);

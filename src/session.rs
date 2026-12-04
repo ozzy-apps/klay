@@ -1,0 +1,572 @@
+//! A sculpting session without a window: the document being sculpted (every subtool, the
+//! active one's level stack and its undo history), the brush, and the stroke in progress.
+//!
+//! Klay's app and Inca's Sculpt mode both drive one. The host owns the window, the camera,
+//! the GPU and the UI; it hands the session pointer positions in canvas pixels with the
+//! camera that turns them into rays, and draws what the session changed.
+
+use crate::camera::Camera;
+use crate::fmt_count;
+use crate::mesh::SculptMesh;
+use crate::multires::Multires;
+use crate::sculpt::{Brush, BrushKind, History, StampSettings, Stroke, UndoStep};
+use crate::sculptris;
+use crate::subtool::SubTool;
+use crate::symmetry::Symmetry;
+use glam::{Vec2, Vec3};
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Past this many vertices Sculptris Pro stops adding (sculpting goes on), so a long session
+/// at the highest Detail cannot outgrow memory.
+pub const SCULPTRIS_MAX_VERTICES: usize = 8_000_000;
+
+/// The host's view: its camera and where its canvas is, in the pixels pointer positions
+/// come in (Klay: window pixels, with the canvas at `origin`).
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub camera: &'a Camera,
+    /// Canvas size in pixels.
+    pub size: Vec2,
+    /// Canvas top-left corner in pointer pixels.
+    pub origin: Vec2,
+}
+
+impl View<'_> {
+    /// The camera ray through pointer point `p`.
+    pub fn ray(&self, p: Vec2) -> (Vec3, Vec3) {
+        let p = p - self.origin;
+        self.camera.ray(p.x, p.y, self.size.x, self.size.y)
+    }
+}
+
+/// How a stroke behaves, read from the UI when it starts.
+#[derive(Clone)]
+pub struct StrokeSettings {
+    /// ZSub (Alt, or the Zsub button).
+    pub invert: bool,
+    pub symmetry: Symmetry,
+    /// Drag brushes hand their move to the GPU (the host has a renderer that does it).
+    pub gpu_grab: bool,
+    /// Alpha, texture and Spotlight.
+    pub assets: StampSettings,
+    /// Stroke › Spacing: least distance between dabs, as a share of the radius.
+    pub spacing: f32,
+    /// LazyMouse on, with this string length in pointer pixels.
+    pub lazy_radius: Option<f32>,
+    /// Stroke › DragRect (`Some(true)`) or DragDot (`Some(false)`) for the UI brush.
+    pub drag_stamp: Option<bool>,
+    /// Sculptris Pro on, at this Detail.
+    pub sculptris_detail: Option<f32>,
+}
+
+/// Sculptris Pro rebuilt the active mesh during a stroke step. The GPU copy (made for
+/// `generation`) is still right before vertex `verts` and triangle `tris`.
+#[derive(Clone, Copy, Debug)]
+pub struct Retessellated {
+    pub verts: usize,
+    pub tris: usize,
+    pub generation: u64,
+}
+
+/// What one stroke step did, for the host to draw.
+#[derive(Default, Debug)]
+pub struct StrokeStep {
+    /// The surface point under the brush.
+    pub hover: Option<Vec3>,
+    /// Sculptris Pro changed the topology: the host's GPU copy needs rewriting.
+    pub retessellated: Option<Retessellated>,
+}
+
+/// Undo steps kept per subtool.
+pub const HISTORY_STEPS: usize = 32;
+
+pub struct Session {
+    /// The level stack of the active subtool; its active level is shown and sculpted.
+    pub doc: Multires,
+    /// Every subtool, the active one included (its stack is `doc`).
+    pub subtools: Vec<SubTool>,
+    pub active_tool: usize,
+    /// The id the next new subtool gets.
+    pub next_tool_id: u64,
+    /// The active subtool's undo history (a parked subtool keeps its own).
+    pub history: History,
+    /// The brush as set in the UI.
+    pub brush: Brush,
+    /// Mesh › Morph Target per subtool id: the level it was stored at and its positions.
+    pub morph_targets: HashMap<u64, (usize, Arc<Vec<Vec3>>)>,
+
+    /// The stroke in progress.
+    pub stroke: Option<Stroke>,
+    /// The brush the stroke in progress was started with (Shift's Smooth, Paint and so on
+    /// already applied).
+    pub stroke_brush: Brush,
+    /// A grab or stamp preview waiting for the next frame, at the input event's pressure.
+    pub stroke_pending: Option<Brush>,
+    /// Canvas point (pixels) the stroke has reached.
+    pub stroke_from: Vec2,
+    /// LazyMouse: the brush point trailing the pointer (canvas pixels).
+    pub lazy_point: Option<Vec2>,
+    /// DragRect (true) / DragDot (false) stroke in progress: the press point (canvas
+    /// pixels) and the surface under it (point, normal).
+    pub drag_stamp: Option<(bool, Vec2, Option<(Vec3, Vec3)>)>,
+
+    /// Sculptris Pro during a stroke: the subtool as it was before (the stroke's undo step
+    /// once the mesh changed).
+    pub sculptris_before: Option<Box<sculptris::Before>>,
+    /// Through the stroke: for each chunk the chunk it was at the start (`None`: rebuilt),
+    /// and for each vertex its number at the start (`u32::MAX`: new).
+    pub sculptris_track: (Vec<Option<u32>>, Vec<u32>),
+    /// The vertex cap was reached this stroke (told once).
+    pub sculptris_capped: bool,
+    /// The stroke has retessellated the mesh.
+    pub sculptris_changed: bool,
+    /// Where the last retessellation pass was centred.
+    pub sculptris_at: Vec<Vec3>,
+    /// Sculptris Pro's Detail for the stroke in progress.
+    pub sculptris_detail: f32,
+    /// LazyMouse string length (pointer pixels) for the stroke in progress.
+    pub lazy_radius: f32,
+    /// Messages for the user (the host shows and drains them: [`Session::take_notices`]).
+    pub notices: Vec<String>,
+}
+
+impl Session {
+    /// A document of one subtool, `name`, made of `mesh`, with up to `budget` vertices over
+    /// all its levels.
+    pub fn new(mesh: SculptMesh, name: String, budget: usize) -> Self {
+        let tool = SubTool {
+            id: 1,
+            name,
+            folder: String::new(),
+            transpose_selected: false,
+            sets: Vec::new(),
+            visible: true,
+            bounds: mesh.bounds(),
+            parked: None,
+            wedge: false,
+            boolean: Default::default(),
+            guides: Default::default(),
+            dynamic: None,
+        };
+        Self {
+            doc: Multires::new(mesh, budget),
+            subtools: vec![tool],
+            active_tool: 0,
+            next_tool_id: 2,
+            history: History::new(HISTORY_STEPS),
+            brush: Brush::default(),
+            morph_targets: HashMap::new(),
+            stroke: None,
+            stroke_brush: Brush::default(),
+            stroke_pending: None,
+            stroke_from: Vec2::ZERO,
+            lazy_point: None,
+            drag_stamp: None,
+            sculptris_before: None,
+            sculptris_track: (Vec::new(), Vec::new()),
+            sculptris_capped: false,
+            sculptris_changed: false,
+            sculptris_at: Vec::new(),
+            sculptris_detail: 0.0,
+            lazy_radius: 0.0,
+            notices: Vec::new(),
+        }
+    }
+
+    /// The active level of the active subtool.
+    pub fn mesh(&self) -> &SculptMesh {
+        self.doc.mesh()
+    }
+
+    /// Messages for the user since the last call.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    fn notify(&mut self, text: impl Into<String>) {
+        self.notices.push(text.into());
+    }
+
+    /// The stored Morph Target of the active subtool, when it fits its active level.
+    pub fn morph_target(&self) -> Option<Arc<Vec<Vec3>>> {
+        let (level, t) = self.morph_targets.get(&self.subtools[self.active_tool].id)?;
+        (*level == self.doc.active() && t.len() == self.doc.mesh().vertex_count()).then(|| t.clone())
+    }
+
+    /// Start a stroke with `brush` (the UI brush with Shift's Smooth or Paint already
+    /// applied) at pointer point `at`, and make its first dabs with `first` (`brush` at the
+    /// pen's pressure).
+    pub fn stroke_begin(&mut self, view: &View, at: Vec2, brush: Brush, first: Brush, settings: StrokeSettings) -> StrokeStep {
+        self.stroke_brush = brush;
+        log::trace!("stroke {:?} invert={} symmetry={}", brush.kind, settings.invert, settings.symmetry.label());
+        self.stroke = Some(
+            Stroke::begin(settings.invert, settings.gpu_grab && brush.kind.gpu_drag(), settings.symmetry)
+                .with_assets(settings.assets)
+                .with_spacing(settings.spacing)
+                .with_morph(self.morph_target()),
+        );
+        if brush.kind == BrushKind::Morph && self.morph_target().is_none() {
+            self.notify("Morph brush: no Morph Target for this level · Mesh › Morph Target › StoreMT");
+        }
+        self.stroke_from = at;
+        self.lazy_radius = settings.lazy_radius.unwrap_or(0.0);
+        // LazyMouse trails sculpt and paint brushes; drag brushes follow the cursor.
+        self.lazy_point = (settings.lazy_radius.is_some() && !brush.kind.is_drag()).then_some(at);
+        // DragRect / DragDot (Stroke): one stamp, placed and sized (or slid) by the drag.
+        self.drag_stamp = match settings.drag_stamp {
+            Some(rect) if brush.kind == self.brush.kind => {
+                let (o, d) = view.ray(at);
+                let under = self.doc.mesh().raycast(o, d).map(|h| (h.point, h.normal));
+                Some((rect, at, under))
+            }
+            _ => None,
+        };
+        if self.drag_stamp.is_some() {
+            self.lazy_point = None;
+        }
+        self.begin_sculptris(settings.sculptris_detail);
+        self.stroke_move(view, at, first)
+    }
+
+    /// Sculptris Pro, at the start of a stroke that can use it: keep the subtool for undo.
+    fn begin_sculptris(&mut self, detail: Option<f32>) {
+        self.sculptris_before = None;
+        self.sculptris_changed = false;
+        self.sculptris_at.clear();
+        let kind = self.stroke_brush.kind;
+        let Some(detail) = detail else { return };
+        if !Stroke::retessellates(kind) || self.drag_stamp.is_some() || !self.stroke_brush.sculpt {
+            return;
+        }
+        if self.doc.count() > 1 {
+            self.notify("Sculptris Pro needs a subtool without subdivision levels · Del Lower first; this stroke sculpts as usual");
+            return;
+        }
+        if !self.doc.layers.list.is_empty() {
+            self.notify("Sculptris Pro: bake or delete the layers first · Mesh › Layers; this stroke sculpts as usual");
+            return;
+        }
+        self.sculptris_detail = detail;
+        self.sculptris_capped = false;
+        self.sculptris_before = Some(Box::new(sculptris::Before::of(self.doc.mesh())));
+        let mesh = self.doc.mesh();
+        self.sculptris_track = ((0..mesh.chunks.len() as u32).map(Some).collect(), (0..mesh.vertex_count() as u32).collect());
+    }
+
+    /// Where the stroke goes next: the pointer at `to`, or with LazyMouse the brush point
+    /// pulled along behind it on its string (it stays put while the pointer moves inside
+    /// the string). The points from the last one reached to it, a few pixels apart, so a
+    /// fast stroke leaves no gaps (Stroke › Spacing thins the dabs).
+    fn stroke_path(&mut self, to: Vec2) -> Vec<Vec2> {
+        let target = match self.lazy_point.as_mut() {
+            Some(lazy) => {
+                let d = to - *lazy;
+                let r = self.lazy_radius;
+                if d.length() > r {
+                    *lazy += d * ((d.length() - r) / d.length());
+                }
+                *lazy
+            }
+            None => to,
+        };
+        let from = std::mem::replace(&mut self.stroke_from, target);
+        let steps = ((target.distance(from) / 3.0).ceil() as usize).clamp(1, 96);
+        (1..=steps).map(|k| from.lerp(target, k as f32 / steps as f32)).collect()
+    }
+
+    /// The pointer moved to `at` during a stroke: dab along the way with `brush` (the
+    /// stroke's brush at the pen's pressure; a drag brush keeps what it picked up with).
+    pub fn stroke_move(&mut self, view: &View, at: Vec2, brush: Brush) -> StrokeStep {
+        let mut out = StrokeStep::default();
+        let fwd = view.camera.forward();
+        let ray = view.ray(at);
+        let Some(stroke) = self.stroke.as_mut() else {
+            return out;
+        };
+        if let Some((rect, anchor, under)) = self.drag_stamp {
+            let mut brush = brush;
+            let (stamp, axis, ray) = if rect {
+                // DragRect: centred on the press, as wide as the drag, turned along it.
+                let Some((hit, normal)) = under else { return out };
+                let drag = at - anchor;
+                if drag.length() < 2.0 {
+                    return out;
+                }
+                brush.radius = drag.length() * view.camera.pixel_size_at(hit, view.size.y);
+                let axis = (view.camera.right() * drag.x - view.camera.up() * drag.y).normalize_or(Vec3::Y);
+                ((hit, normal), Some(axis), view.ray(anchor))
+            } else {
+                // DragDot: the stamp follows the pointer.
+                let Some(h) = self.doc.mesh().raycast(ray.0, ray.1) else { return out };
+                ((h.point, h.normal), None, ray)
+            };
+            self.stroke_brush.radius = brush.radius;
+            out.hover = Some(stamp.0);
+            if let Some(stroke) = self.stroke.as_mut() {
+                stroke.restamp(self.doc.mesh_mut(), &brush, stamp.0, stamp.1, fwd, ray, axis);
+            }
+            return out;
+        }
+        if stroke.grabbing() {
+            stroke.dab(self.doc.mesh_mut(), &self.stroke_brush, Vec3::ZERO, Vec3::Y, fwd, ray);
+            return out;
+        }
+        let path = self.stroke_path(at);
+        if self.sculptris_before.is_some() {
+            out.retessellated = self.sculptris_pass(view, &path, brush.radius);
+        }
+        for p in path {
+            let ray = view.ray(p);
+            let Some(hit) = self.doc.mesh().raycast(ray.0, ray.1) else {
+                continue;
+            };
+            out.hover = Some(hit.point);
+            if let Some(stroke) = self.stroke.as_mut() {
+                stroke.dab(self.doc.mesh_mut(), &brush, hit.point, hit.normal, fwd, ray);
+            }
+        }
+        out
+    }
+
+    /// Sculptris Pro before the dabs at `path`: retessellate around where they land (and
+    /// their symmetry images) when the brush has moved on from the last pass.
+    fn sculptris_pass(&mut self, view: &View, path: &[Vec2], radius: f32) -> Option<Retessellated> {
+        if self.doc.mesh().vertex_count() > SCULPTRIS_MAX_VERTICES {
+            if !self.sculptris_capped {
+                self.sculptris_capped = true;
+                self.notify(format!("Sculptris Pro stops adding past {} vertices · lower Detail or ZRemesher first", fmt_count(SCULPTRIS_MAX_VERTICES)));
+            }
+            return None;
+        }
+        let hits: Vec<Vec3> = path
+            .iter()
+            .filter_map(|&p| {
+                let (o, d) = view.ray(p);
+                self.doc.mesh().raycast(o, d).map(|h| h.point)
+            })
+            .collect();
+        let fresh = hits.iter().any(|h| self.sculptris_at.iter().all(|c| c.distance(*h) > radius * 0.3));
+        if !fresh {
+            return None;
+        }
+        let images = self.stroke.as_ref()?.symmetry_images();
+        let centres: Vec<Vec3> = hits.iter().flat_map(|&h| images.of(h)).collect();
+        let target = sculptris::target_edge(radius, self.sculptris_detail);
+        self.sculptris_at = hits;
+        let t = Instant::now();
+        let (mesh, stats, origin, carried) = sculptris::retessellated_tracked(self.doc.mesh(), &centres, radius * 1.15, target, &self.sculptris_track.1)?;
+        let chunks: Vec<Option<u32>> = origin.iter().map(|o| o.and_then(|c| self.sculptris_track.0[c as usize])).collect();
+        self.sculptris_track = (chunks, carried);
+        if let Some(s) = self.stroke.as_mut() {
+            s.rebase();
+        }
+        // What the GPU copy must take again: vertices from the first chunk that changed,
+        // triangles from the first that differs.
+        let old = self.doc.mesh();
+        let verts = old.chunks.iter().zip(&mesh.chunks).position(|(a, b)| a.vert_end != b.vert_end).map_or(old.vertex_count().min(mesh.vertex_count()), |c| old.chunks[c].vert_start as usize);
+        let verts = (0..verts).into_par_iter().find_first(|&v| old.positions[v] != mesh.positions[v]).unwrap_or(verts);
+        let shared = old.indices.len().min(mesh.indices.len());
+        let tris = (0..shared).into_par_iter().find_first(|&i| old.indices[i] != mesh.indices[i]).unwrap_or(shared) / 3;
+        let generation = self.doc.generation;
+        let budget = self.doc.budget;
+        let frozen = self.doc.frozen.take();
+        self.doc = Multires::new(mesh, budget);
+        self.doc.frozen = frozen;
+        self.sculptris_changed = true;
+        log::debug!("sculptris: {stats:?} in {:.1} ms", t.elapsed().as_secs_f32() * 1000.0);
+        Some(Retessellated { verts, tris, generation })
+    }
+
+    /// End the stroke in progress: one undo step named after its brush. Returns a status
+    /// line when Sculptris Pro changed the mesh.
+    pub fn stroke_end(&mut self) -> Option<String> {
+        let status = self.end_sculptris();
+        if let Some(stroke) = self.stroke.take() {
+            let level = self.doc.active();
+            self.commit_stroke(stroke, level);
+        }
+        self.lazy_point = None;
+        self.drag_stamp = None;
+        status
+    }
+
+    /// Sculptris Pro at the end of a stroke that changed the mesh: one undo step that puts
+    /// the whole subtool back. Returns its status line when it took the stroke.
+    fn end_sculptris(&mut self) -> Option<String> {
+        let before = self.sculptris_before.take()?;
+        let changed = std::mem::take(&mut self.sculptris_changed);
+        self.sculptris_at.clear();
+        if !changed {
+            return None;
+        }
+        if let Some(stroke) = self.stroke.take() {
+            let _ = stroke.end(self.doc.mesh_mut());
+        }
+        let tris = (before.idx.len() / 3, self.doc.mesh().triangle_count());
+        // Only the chunks the stroke rebuilt (and the vertices it moved elsewhere) are kept
+        // for undo, and undo puts the layout back exactly.
+        let t = Instant::now();
+        let (origin, orig) = std::mem::take(&mut self.sculptris_track);
+        let step = match sculptris::stroke_undo(&before, self.doc.mesh(), &origin, &orig) {
+            Some(undo) => {
+                log::info!(
+                    "sculptris: undo keeps {:.1} MB (a full copy: {:.1} MB), {:.0} ms",
+                    undo.bytes() as f32 / 1e6,
+                    (before.pos.len() * 12 + before.idx.len() * 4) as f32 / 1e6,
+                    t.elapsed().as_secs_f32() * 1000.0
+                );
+                UndoStep::Region(Box::new(undo))
+            }
+            // Should not happen; a whole copy is always right.
+            None => {
+                log::warn!("sculptris: the stroke's undo is kept as a whole copy");
+                let mesh = SculptMesh::from_chunked(before.pos.clone(), before.idx.clone(), &before.ranges);
+                let mut doc = Multires::new(mesh, self.doc.budget);
+                {
+                    let m = doc.mesh_mut();
+                    m.mask = before.mask.clone();
+                    m.colors = before.colors.clone();
+                    if !before.groups.is_empty() {
+                        m.set_groups(before.groups.clone());
+                    }
+                    if !before.hidden.is_empty() {
+                        m.set_hidden(before.hidden.clone());
+                    }
+                }
+                UndoStep::Replace(Box::new(doc.pack()))
+            }
+        };
+        self.history.push(step);
+        self.history.name_last(self.stroke_brush.kind.name());
+        self.morph_targets.remove(&self.subtools[self.active_tool].id);
+        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        Some(format!("Sculptris Pro: {} → {} triangles", fmt_count(tris.0), fmt_count(tris.1)))
+    }
+
+    /// One undo step for a finished stroke at `level`: its positions and its paint, named
+    /// after the brush in Edit › History.
+    pub fn commit_stroke(&mut self, stroke: Stroke, level: usize) {
+        let name = self.stroke_brush.kind.name();
+        self.commit_stroke_named(stroke, level, name);
+    }
+
+    /// [`commit_stroke`](Self::commit_stroke) under `name` in Edit › History.
+    pub fn commit_stroke_named(&mut self, mut stroke: Stroke, level: usize, name: &str) {
+        let paint = stroke.take_paint();
+        let mut steps = Vec::new();
+        if let Some(snapshot) = stroke.end(self.doc.mesh_mut()) {
+            let chunks = self.doc.finish_stroke(level, snapshot);
+            steps.push(UndoStep::Stroke { level, chunks });
+        }
+        if !paint.is_empty() {
+            steps.push(UndoStep::Paint(self.doc.finish_paint(level, paint)));
+        }
+        match steps.len() {
+            0 => return,
+            1 => self.history.push(steps.pop().unwrap()),
+            _ => self.history.push(UndoStep::Steps(steps.into_iter().rev().collect())),
+        }
+        self.history.name_last(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitive::Primitive;
+
+    fn sphere(segments: u32) -> Session {
+        let (p, i) = Primitive::Sphere.build(segments, 1.0);
+        Session::new(SculptMesh::from_raw(p, i), "Sphere 1".into(), 64_000_000)
+    }
+
+    fn camera() -> Camera {
+        Camera { yaw: 0.0, pitch: 0.0, aspect: 1.0, ..Camera::new() }
+    }
+
+    fn settings() -> StrokeSettings {
+        StrokeSettings {
+            invert: false,
+            symmetry: true.into(),
+            gpu_grab: false,
+            assets: StampSettings::default(),
+            spacing: crate::sculpt::SPACING,
+            lazy_radius: None,
+            drag_stamp: None,
+            sculptris_detail: None,
+        }
+    }
+
+    /// A stroke across the front, in pointer pixels of a 400 × 400 canvas at (100, 50).
+    fn drag(s: &mut Session, brush: Brush, settings: StrokeSettings) -> (Option<Vec3>, bool) {
+        let camera = camera();
+        let view = View { camera: &camera, size: Vec2::splat(400.0), origin: Vec2::new(100.0, 50.0) };
+        let at = |x: f32| Vec2::new(100.0 + x, 50.0 + 190.0);
+        let mut hover = s.stroke_begin(&view, at(170.0), brush, brush, settings).hover;
+        let mut retessellated = false;
+        for k in 1..=20 {
+            let step = s.stroke_move(&view, at(170.0 + k as f32 * 3.0), brush);
+            hover = step.hover.or(hover);
+            retessellated |= step.retessellated.is_some();
+        }
+        s.stroke_end();
+        (hover, retessellated)
+    }
+
+    #[test]
+    fn a_stroke_sculpts_both_sides_and_undoes_in_one_step() {
+        let mut s = sphere(64);
+        let before = s.mesh().positions.clone();
+        let brush = Brush { kind: BrushKind::ClayBuildup, radius: 0.15, strength: 0.6, ..Brush::default() };
+        let (hover, _) = drag(&mut s, brush, settings());
+        assert!(hover.is_some_and(|h| h.z > 0.5), "the brush is on the front: {hover:?}");
+        let moved: Vec<_> = s.mesh().positions.iter().zip(&before).filter(|(a, b)| a.distance(**b) > 1e-6).map(|(a, _)| *a).collect();
+        assert!(moved.iter().any(|p| p.x > 0.05) && moved.iter().any(|p| p.x < -0.05), "X symmetry sculpts both sides");
+        assert!(s.stroke.is_none() && s.history.can_undo());
+        assert_eq!(s.history.names().0.last().map(String::as_str), Some(BrushKind::ClayBuildup.name()));
+        s.history.undo(&mut s.doc);
+        assert_eq!(s.mesh().positions, before);
+    }
+
+    #[test]
+    fn lazy_mouse_holds_the_brush_back_inside_its_string() {
+        let mut s = sphere(64);
+        let before = s.mesh().positions.clone();
+        let brush = Brush { kind: BrushKind::Draw, radius: 0.1, strength: 0.6, ..Brush::default() };
+        // A 100-pixel string: the 60-pixel drag never pulls the brush point along.
+        let (_, _) = drag(&mut s, brush, StrokeSettings { lazy_radius: Some(100.0), ..settings() });
+        let first = s.mesh().positions.iter().zip(&before).filter(|(a, b)| a.distance(**b) > 1e-6).count();
+        s.history.undo(&mut s.doc);
+        let (_, _) = drag(&mut s, brush, settings());
+        let whole = s.mesh().positions.iter().zip(&before).filter(|(a, b)| a.distance(**b) > 1e-6).count();
+        assert!(first > 0 && first < whole, "lazy {first} vs whole {whole}");
+    }
+
+    #[test]
+    fn sculptris_pro_retessellates_and_undo_puts_the_mesh_back() {
+        let mut s = sphere(24);
+        let (positions, triangles) = (s.mesh().positions.clone(), s.mesh().triangle_count());
+        let brush = Brush { kind: BrushKind::ClayBuildup, radius: 0.3, strength: 0.6, ..Brush::default() };
+        let (_, retessellated) = drag(&mut s, brush, StrokeSettings { sculptris_detail: Some(1.0), ..settings() });
+        assert!(retessellated, "the stroke retessellated");
+        assert_ne!(s.mesh().triangle_count(), triangles, "the stroke changed the topology");
+        assert!(s.history.can_undo());
+        s.history.undo(&mut s.doc);
+        assert_eq!(s.mesh().triangle_count(), triangles);
+        assert_eq!(s.mesh().positions, positions);
+    }
+
+    #[test]
+    fn sculptris_pro_waits_for_a_stack_without_levels() {
+        let mut s = sphere(24);
+        assert!(s.doc.divide());
+        let triangles = s.mesh().triangle_count();
+        let brush = Brush { kind: BrushKind::ClayBuildup, radius: 0.3, ..Brush::default() };
+        let (_, retessellated) = drag(&mut s, brush, StrokeSettings { sculptris_detail: Some(1.0), ..settings() });
+        assert!(!retessellated && s.mesh().triangle_count() == triangles);
+        assert!(s.take_notices().iter().any(|n| n.starts_with("Sculptris Pro needs")));
+    }
+}
