@@ -119,6 +119,38 @@ pub struct Retessellated {
     pub generation: u64,
 }
 
+/// A change of topology that runs on a thread of its own (seconds on a dense mesh).
+#[derive(Clone, Debug)]
+pub enum TopologyOp {
+    /// Remesh (ZBrush: DynaMesh): an even new surface from the voxels inside the model.
+    Remesh(crate::wedge::Settings),
+    /// ZRemesher: clean quads that follow the forms (and the subtool's guide curves).
+    ZRemesher(crate::zremesh::Settings),
+    /// Decimation: fewer triangles where the surface is flat, the silhouette kept.
+    Decimate(crate::decimate::Settings),
+}
+
+impl TopologyOp {
+    pub fn name(&self) -> &'static str {
+        match self {
+            TopologyOp::Remesh(_) => "Remesh",
+            TopologyOp::ZRemesher(_) => "ZRemesher",
+            TopologyOp::Decimate(_) => "Decimation",
+        }
+    }
+}
+
+/// What a topology job hands back: the new mesh, and a detail for the status line.
+pub type TopologyDone = (SculptMesh, String);
+
+/// The work of a topology job, to run on a thread ([`crate::jobs::Job::spawn`]).
+pub type TopologyWork = Box<dyn FnOnce() -> crate::jobs::Done<TopologyDone> + Send>;
+
+/// The ZRemesher guide curves of a subtool as polylines.
+pub fn guide_lines(guides: &[crate::curve::Curve]) -> Vec<Vec<Vec3>> {
+    guides.iter().flat_map(|g| g.pieces.iter().map(|p| g.points[p.clone()].to_vec())).collect()
+}
+
 /// One undo or redo step that was taken.
 #[derive(Clone, Copy, Debug)]
 pub struct HistoryStepped {
@@ -728,6 +760,136 @@ impl Session {
         self.doc.set_active(level);
         Ok(Some(t.elapsed().as_secs_f32() * 1000.0))
     }
+
+    /// What a job started now runs on: the active subtool, its edit count and level. A
+    /// result for another key is out of date.
+    pub fn job_key(&self) -> (u64, u64, usize) {
+        (self.subtools[self.active_tool].id, self.history.edits(), self.doc.active())
+    }
+
+    /// Whether the active subtool's topology may change (no subdivision levels, no layers),
+    /// or why not.
+    pub fn topology_allowed(&self, what: &str) -> Result<(), String> {
+        if self.doc.count() > 1 {
+            return Err(format!("{what} needs a subtool without subdivision levels · Geometry: Del Higher / Del Lower"));
+        }
+        if !self.doc.layers.list.is_empty() {
+            return Err(format!("{what}: bake or delete the layers first · Mesh › Layers"));
+        }
+        Ok(())
+    }
+
+    /// The thread work of `op` on the active subtool (what it reads is copied out now), or
+    /// why it cannot run.
+    pub fn topology_work(&self, op: TopologyOp) -> Result<TopologyWork, String> {
+        let mesh = self.doc.mesh().clone();
+        match op {
+            TopologyOp::Remesh(settings) => {
+                if self.doc.count() > 1 {
+                    return Err("Remesh needs a subtool without subdivision levels · Geometry: Del Higher / Del Lower".into());
+                }
+                if !crate::wedge::closed(&mesh) {
+                    return Err("Remesh needs a closed surface (this one has a border)".into());
+                }
+                Ok(Box::new(move || {
+                    // An internal inconsistency is reported, not allowed to take the model down.
+                    let out = crate::wedge::remesh(&mesh, &settings).map_err(|e| format!("{e} (on this mesh)"))?;
+                    drop(mesh);
+                    let (grid, flips) = (out.stats.grid, out.stats.flips);
+                    crate::jobs::check()?;
+                    let mesh = SculptMesh::from_raw_painted(out.positions, out.indices, out.groups, out.colors);
+                    Ok((mesh, format!(" · at {}, grid {}×{}×{}, {flips} corners turned", settings.resolution, grid[0], grid[1], grid[2])))
+                }))
+            }
+            TopologyOp::ZRemesher(settings) => {
+                self.topology_allowed("ZRemesher")?;
+                let guides = guide_lines(&self.subtools[self.active_tool].guides);
+                Ok(Box::new(move || {
+                    let (out, stats) = crate::zremesh::zremesh(&mesh, &settings, &guides)?;
+                    log::info!("ZRemesher: {stats:?}");
+                    let mirror = settings.mirror.map_or(String::new(), |plane| format!(" · {} symmetry", plane.axis.name()));
+                    let plan = if !settings.layout {
+                        String::new()
+                    } else if stats.planned {
+                        " · planned layout".to_string()
+                    } else {
+                        format!(" · layout not planned ({})", stats.fallback.as_deref().unwrap_or("unknown"))
+                    };
+                    Ok((out, format!(" · {} quads{mirror}{plan}", fmt_count(stats.quads))))
+                }))
+            }
+            TopologyOp::Decimate(settings) => {
+                if !self.doc.layers.list.is_empty() {
+                    return Err("Decimation: bake or delete the layers first · Mesh › Layers".into());
+                }
+                let raw = crate::decimate::Raw::of(&mesh);
+                drop(mesh);
+                Ok(Box::new(move || {
+                    let d = crate::decimate::decimate_raw(&raw, &settings).ok_or("nothing to decimate at this percentage")?;
+                    Ok((d.mesh, String::new()))
+                }))
+            }
+        }
+    }
+
+    /// The active subtool's whole stack replaced by `mesh` (one level), as one undo step
+    /// that keeps the old stack. The new stack has a new generation: the host uploads it
+    /// afresh. Returns the status line.
+    pub fn replace_topology(&mut self, what: &str, mesh: SculptMesh) -> String {
+        let (before, after) = (self.doc.mesh().triangle_count(), mesh.triangle_count());
+        let budget = self.doc.budget;
+        let old = std::mem::replace(&mut self.doc, Multires::new(mesh, budget));
+        // Frozen subdivision levels stay frozen through topology changes.
+        self.doc.frozen = old.frozen.clone();
+        self.history.push(UndoStep::Replace(Box::new(old.pack())));
+        self.history.name_last(what);
+        self.morph_targets.remove(&self.subtools[self.active_tool].id);
+        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        format!("{what}: {} → {} triangles", fmt_count(before), fmt_count(after))
+    }
+
+    /// A topology job's result, put in when it is still for the model as it is (`key` from
+    /// [`Session::job_key`] when it started). Returns the status line, or why it was dropped.
+    pub fn finish_topology(&mut self, what: &str, key: (u64, u64, usize), done: TopologyDone, secs: f32) -> Result<String, String> {
+        if key != self.job_key() {
+            return Err(format!("{what} dropped: the subtool changed while it ran · run it again"));
+        }
+        let levels = self.doc.count() > 1;
+        let (mesh, detail) = done;
+        let status = self.replace_topology(what, mesh);
+        if levels {
+            self.notify(format!("{what} replaced the subdivision levels with its result · undo brings them back"));
+        }
+        Ok(format!("{status} in {secs:.1} s{detail}"))
+    }
+
+    /// A change of topology made at once (Close Holes, Del Hidden, Mirror And Weld, Panel
+    /// Loops…): `f` gives the new mesh, or `None` when there is nothing to do. One undo step.
+    pub fn topology_op(&mut self, what: &str, f: impl FnOnce(&SculptMesh) -> Option<SculptMesh>) -> Result<String, String> {
+        self.topology_allowed(what)?;
+        let mesh = f(self.doc.mesh()).ok_or_else(|| format!("{what}: nothing to do on this subtool"))?;
+        Ok(self.replace_topology(what, mesh))
+    }
+
+    /// Delete the levels above (`higher`) or below the active one (ZBrush: Del Higher, Del
+    /// Lower). Not undoable: the undo list, whose steps name levels, is cleared.
+    pub fn delete_levels(&mut self, higher: bool) -> Result<String, String> {
+        if higher && !self.doc.layers.list.is_empty() {
+            return Err("Bake or delete the layers before Del Higher · Mesh › Layers".into());
+        }
+        let n = if higher { self.doc.delete_higher() } else { self.doc.delete_lower() };
+        if n == 0 {
+            return Err(if higher { "No levels above this one".into() } else { "No levels below this one".into() });
+        }
+        self.history.clear();
+        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        Ok(format!(
+            "{}: {n} level{} deleted, {} vertices at the base · undo history cleared",
+            if higher { "Del Higher" } else { "Del Lower" },
+            if n == 1 { "" } else { "s" },
+            fmt_count(self.doc.vertex_counts()[0])
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -949,6 +1111,53 @@ mod tests {
         assert!((ratio - 2.0).abs() < 1e-3, "{ratio}");
         // Same as the camera's own pixel size.
         assert!((view.pixel_size_at(at) - camera.pixel_size_at(at, 400.0)).abs() < 1e-5);
+    }
+
+    fn run(s: &mut Session, op: TopologyOp) -> Result<String, String> {
+        let work = s.topology_work(op.clone())?;
+        let job = crate::jobs::Job::spawn(op.name(), s.job_key(), work);
+        let done = job.poll(true).unwrap()?;
+        s.finish_topology(op.name(), job.key, done, job.secs())
+    }
+
+    #[test]
+    fn remesh_zremesher_and_decimation_run_as_jobs_and_undo() {
+        let mut s = sphere(48);
+        let tris = s.mesh().triangle_count();
+        let status = run(&mut s, TopologyOp::Remesh(crate::wedge::Settings { resolution: 48, ..Default::default() })).unwrap();
+        assert!(status.starts_with("Remesh:"), "{status}");
+        assert_ne!(s.mesh().triangle_count(), tris);
+        run(&mut s, TopologyOp::ZRemesher(crate::zremesh::Settings { target_k: 0.5, ..Default::default() })).unwrap();
+        assert!(s.mesh().quads.iter().any(|&q| q != crate::mesh::LONE), "ZRemesher made quads");
+        let before = s.mesh().triangle_count();
+        run(&mut s, TopologyOp::Decimate(crate::decimate::Settings { keep_percent: 30.0, ..Default::default() })).unwrap();
+        assert!(s.mesh().triangle_count() < before);
+        for _ in 0..3 {
+            s.history_step(true).unwrap();
+        }
+        assert_eq!(s.mesh().triangle_count(), tris, "three undos bring the sphere back");
+    }
+
+    #[test]
+    fn a_job_for_a_model_that_changed_is_dropped() {
+        let mut s = sphere(32);
+        let op = TopologyOp::Decimate(Default::default());
+        let work = s.topology_work(op.clone()).unwrap();
+        let job = crate::jobs::Job::spawn(op.name(), s.job_key(), work);
+        assert!(s.mask_op(MaskOp::All), "an edit while it runs");
+        let done = job.poll(true).unwrap().unwrap();
+        assert!(s.finish_topology(op.name(), job.key, done, 0.0).unwrap_err().contains("dropped"));
+    }
+
+    #[test]
+    fn topology_waits_for_a_stack_without_levels_and_del_lower_gives_one() {
+        let mut s = sphere(24);
+        assert!(s.divide(true, false).is_ok());
+        assert!(s.topology_work(TopologyOp::Remesh(Default::default())).is_err());
+        let msg = s.delete_levels(false).unwrap();
+        assert!(msg.starts_with("Del Lower: 1 level deleted"), "{msg}");
+        assert_eq!(s.doc.count(), 1);
+        assert!(s.topology_work(TopologyOp::Remesh(Default::default())).is_ok());
     }
 }
 

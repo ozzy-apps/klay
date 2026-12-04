@@ -48,6 +48,47 @@ pub fn check() -> Result<(), String> {
     if cancelled() { Err("cancelled".into()) } else { Ok(()) }
 }
 
+/// A job on its own thread with what it was started on (so a result that arrives after
+/// the model changed can be dropped): a host polls it each frame.
+pub struct Job<T> {
+    rx: Receiver<Done<T>>,
+    cancel: Arc<AtomicBool>,
+    pub name: &'static str,
+    /// What it was started on (`Session::job_key`): subtool, edit count and level.
+    pub key: (u64, u64, usize),
+    pub started: std::time::Instant,
+}
+
+impl<T: Send + 'static> Job<T> {
+    /// Run `f` as job `name` on `key`.
+    pub fn spawn(name: &'static str, key: (u64, u64, usize), f: impl FnOnce() -> Done<T> + Send + 'static) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let rx = spawn(cancel.clone(), f);
+        Job { rx, cancel, name, key, started: std::time::Instant::now() }
+    }
+
+    /// Its result once it is done (`wait`: block until then), else `None`.
+    pub fn poll(&self, wait: bool) -> Option<Done<T>> {
+        if wait {
+            return Some(self.rx.recv().unwrap_or_else(|_| Err("the thread stopped".into())));
+        }
+        match self.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("the thread stopped".into())),
+        }
+    }
+
+    /// Stop it: the algorithm stops at its next phase and its result is dropped.
+    pub fn cancel(self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn secs(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

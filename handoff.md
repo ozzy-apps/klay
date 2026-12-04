@@ -1079,6 +1079,13 @@ The user shared four reference images of hand-made / Quad Remesher-quality chara
 - Still open: the rifle and dropship remesh but poorly (rifle 27.8% bad, 706 folded; dropship 23.8%, 397): parts thinner than a quad at 10k; Detect Edges keeps only 4 of 17,020 sharp edges on the Meshy rifle (clean_lines drops nearly all of Meshy's broken edges), so hard surfaces get no edge loops. The brute's limbs are not tubes (length under 1.2 × girth: bulky arms, short legs); grey's face is too far from human proportions for the nest (falls back to the old eye and mouth insets) and its body overshoots the count (15.6k for 10k).
 - Verified: all 469 tests; six shapes, bust, bust loops, blob eyes identical; T-pose 5k/10k/20k byte-identical to the committed default.
 
+## Step 125 — Session, slice 4: topology jobs (Remesh, ZRemesher, Decimation, Del levels) (2026-12-04)
+
+- **`klay_core::jobs::Job<T>`:** a job on its own thread with the key it was started on (`Session::job_key`: subtool, edit count, level); `spawn`, `poll(wait)`, `cancel`, `secs`.
+- **On `Session`:** `TopologyOp` (Remesh / ZRemesher / Decimate with their settings), `topology_work(op)` copies what the job reads and refuses as before (levels, layers, an open surface for Remesh), `finish_topology(what, key, done, secs)` drops a result for a model that changed, `replace_topology` (one undo step keeping the old stack), `topology_op` (immediate ones), `delete_levels(higher)`, `topology_allowed`. `guide_lines` moved here.
+- **Klay's App** starts Remesh, ZRemesher and Decimation through `start_topology` (its own `GeoJob` slot and Cancel stay), and `replace_topology` / `delete_levels` call the session's, keeping the GPU side.
+- **Tests:** 3 new `session::tests` (the three ops as jobs and three undos back; a stale result dropped; topology waits for Del Lower). `cargo test -p klay-core`: 335 passed. `cargo test --bin klay`: 164 passed, the same 3 pre-existing failures. `--selftest-wedge`, `-remesh`, `-subtools` pass.
+
 ## Step 124 — Host-ready Session: matrix View and polygon I/O (2026-12-04, branch `klay-core`, merged to `main`)
 
 Groundwork for Inca's Sculpt mode (phase 4). No behaviour change in Klay.

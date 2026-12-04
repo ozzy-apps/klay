@@ -235,9 +235,8 @@ fn shown_uvs(doc: &Multires) -> &[[Vec2; 3]] {
 }
 
 /// ZRemesher guides as polylines, one per piece of each guide.
-fn guide_lines(guides: &[curve::Curve]) -> Vec<Vec<Vec3>> {
-    guides.iter().flat_map(|g| g.pieces.iter().map(|p| g.points[p.clone()].to_vec())).collect()
-}
+#[cfg(test)]
+use klay_core::session::guide_lines;
 
 /// A press that moves less than this (physical pixels) before release is a click.
 const CLICK_SLOP: f32 = 4.0;
@@ -1444,6 +1443,19 @@ impl App {
         }
     }
 
+    /// A topology job (`Session::topology_work`) as the geometry job of its name; a refusal
+    /// is shown.
+    fn start_topology(&mut self, op: session::TopologyOp, wedge_on: bool) {
+        let name = op.name();
+        match self.session.topology_work(op) {
+            Ok(work) => self.start_geo(name, wedge_on, move || work().map(|(mesh, detail)| GeoDone::Topology { mesh, detail })),
+            Err(why) => {
+                self.workspace.notify(why.clone());
+                self.status = why;
+            }
+        }
+    }
+
     /// Cancel the geometry job: the model stays as it is, and whatever the thread still
     /// makes is dropped (the algorithms stop at their next phase).
     fn cancel_geo(&mut self) {
@@ -1595,20 +1607,12 @@ impl App {
     /// The active subtool's whole stack replaced by `mesh` (one level), as one undo step
     /// that keeps the old stack packed.
     fn replace_topology(&mut self, what: &str, mesh: SculptMesh) {
-        let (before, after) = (self.session.doc.mesh().triangle_count(), mesh.triangle_count());
-        let budget = self.session.doc.budget;
-        let old = std::mem::replace(&mut self.session.doc, Multires::new(mesh, budget));
-        // Frozen subdivision levels stay frozen through topology changes.
-        self.session.doc.frozen = old.frozen.clone();
-        self.session.history.push(UndoStep::Replace(Box::new(old.pack())));
-        self.session.history.name_last(what);
-        self.session.morph_targets.remove(&self.session.subtools[self.session.active_tool].id);
-        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
+        let status = self.session.replace_topology(what, mesh);
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.clear_levels();
         }
         self.show_active_level();
-        self.workspace.notify(format!("{what}: {} → {} triangles", fmt_count(before), fmt_count(after)));
+        self.workspace.notify(status);
     }
 
     /// Geometry › UV Map › Unwrap (ZBrush: UV Master): UVs for the base level of the active
@@ -2347,16 +2351,7 @@ impl App {
         if !self.geo_free("Decimation") {
             return;
         }
-        if !self.session.doc.layers.list.is_empty() {
-            self.workspace.notify("Decimation: bake or delete the layers first · Mesh › Layers");
-            return;
-        }
-        let mesh = decimate::Raw::of(self.session.doc.mesh());
-        let settings = self.workspace.decimation;
-        self.start_geo("Decimation", false, move || {
-            let d = decimate::decimate_raw(&mesh, &settings).ok_or("nothing to decimate at this percentage")?;
-            Ok(GeoDone::Topology { mesh: d.mesh, detail: String::new() })
-        });
+        self.start_topology(session::TopologyOp::Decimate(self.workspace.decimation), false);
     }
 
     /// SubTool › Project › ProjectAll: the shown level of the active subtool moved onto
@@ -2404,29 +2399,14 @@ impl App {
     /// Geometry › ZRemesher: the active subtool rebuilt as quads on a thread of its own, put
     /// in as one undo step.
     fn start_zremesh(&mut self) {
-        if !self.geo_free("ZRemesher") || !self.topology_allowed("ZRemesher") {
+        if !self.geo_free("ZRemesher") {
             return;
         }
-        let mesh = self.session.doc.mesh().clone();
         let settings = zremesh::Settings {
-            mirror: self.workspace.zremesh_plane(mesh.bounds()),
+            mirror: self.workspace.zremesh_plane(self.session.doc.mesh().bounds()),
             ..self.workspace.zremesh
         };
-        let guides = guide_lines(&self.session.subtools[self.session.active_tool].guides);
-        self.start_geo("ZRemesher", false, move || {
-            let (out, stats) = zremesh::zremesh(&mesh, &settings, &guides)?;
-            log::info!("ZRemesher: {stats:?}");
-            let mirror = settings.mirror.map_or(String::new(), |plane| format!(" · {} symmetry", plane.axis.name()));
-            // With Plan Layout: whether it was planned, or why it fell back.
-            let plan = if !settings.layout {
-                String::new()
-            } else if stats.planned {
-                " · planned layout".to_string()
-            } else {
-                format!(" · layout not planned ({})", stats.fallback.as_deref().unwrap_or("unknown"))
-            };
-            Ok(GeoDone::Topology { mesh: out, detail: format!(" · {} quads{mirror}{plan}", fmt_count(stats.quads)) })
-        });
+        self.start_topology(session::TopologyOp::ZRemesher(settings), false);
     }
 
     /// [`start_zremesh`](Self::start_zremesh), waited for (start-up flags and tests).
@@ -5805,40 +5785,20 @@ impl App {
             self.status = why;
             return;
         }
-        let mesh = self.session.doc.mesh().clone();
-        let settings = self.wedge;
-        self.start_geo("Remesh", on, move || {
-            // An internal inconsistency is reported, not allowed to take the model down.
-            let out = wedge::remesh(&mesh, &settings).map_err(|e| format!("{e} (on this mesh)"))?;
-            drop(mesh);
-            let (grid, flips) = (out.stats.grid, out.stats.flips);
-            jobs::check()?;
-            let mesh = SculptMesh::from_raw_painted(out.positions, out.indices, out.groups, out.colors);
-            Ok(GeoDone::Topology { mesh, detail: format!(" · at {}, grid {}×{}×{}, {flips} corners turned", settings.resolution, grid[0], grid[1], grid[2]) })
-        });
+        self.start_topology(session::TopologyOp::Remesh(self.wedge), on);
     }
 
     /// Delete the levels above (`higher`) or below the shown one (ZBrush: Del Higher, Del
     /// Lower). Not undoable: the undo list, whose steps name levels, is cleared.
     fn delete_levels(&mut self, higher: bool) {
-        if higher && !self.session.doc.layers.list.is_empty() {
-            self.workspace.notify("Bake or delete the layers before Del Higher · Mesh › Layers");
-            return;
+        match self.session.delete_levels(higher) {
+            Ok(status) => {
+                self.show_active_level();
+                self.status = status;
+                self.workspace.notify(self.status.clone());
+            }
+            Err(why) => self.workspace.notify(why),
         }
-        let n = if higher { self.session.doc.delete_higher() } else { self.session.doc.delete_lower() };
-        if n == 0 {
-            self.workspace.notify(if higher { "No levels above this one" } else { "No levels below this one" });
-            return;
-        }
-        self.session.history.clear();
-        self.show_active_level();
-        self.status = format!(
-            "{}: {n} level{} deleted, {} vertices at the base · undo history cleared",
-            if higher { "Del Higher" } else { "Del Lower" },
-            if n == 1 { "" } else { "s" },
-            fmt_count(self.session.doc.vertex_counts()[0])
-        );
-        self.workspace.notify(self.status.clone());
     }
 
     /// Press the left button at `from` with `mods`, drag to `to` and release, through the
