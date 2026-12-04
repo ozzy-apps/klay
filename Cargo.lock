@@ -1494,6 +1494,7 @@ dependencies = [
  "gltf",
  "image",
  "inca-klay-bridge",
+ "klay-core",
  "log",
  "percent-encoding",
  "pollster 1.0.1",
@@ -1507,6 +1508,21 @@ dependencies = [
  "wgpu",
  "winit",
  "x11rb",
+]
+
+[[package]]
+name = "klay-core"
+version = "0.51.0"
+dependencies = [
+ "base64",
+ "bytemuck",
+ "glam",
+ "gltf",
+ "image",
+ "log",
+ "percent-encoding",
+ "rayon",
+ "ufbx",
 ]
 
 [[package]]

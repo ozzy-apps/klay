@@ -953,7 +953,7 @@ mod tests {
 
 /// Per triangle, its three corner UVs and the UVs at its three edge midpoints.
 /// Smoothing runs on face-varying topology, with island borders held in place.
-pub(crate) fn subdivision_uvs(indices: &[u32], uvs: &[[Vec2; 3]], smooth: bool) -> Vec<[Vec2; 6]> {
+pub fn subdivision_uvs(indices: &[u32], uvs: &[[Vec2; 3]], smooth: bool) -> Vec<[Vec2; 6]> {
     if !smooth {
         return uvs.iter().map(|q| [q[0], q[1], q[2], (q[0] + q[1]) * 0.5, (q[1] + q[2]) * 0.5, (q[2] + q[0]) * 0.5]).collect();
     }
@@ -1003,7 +1003,7 @@ pub(crate) fn subdivision_uvs(indices: &[u32], uvs: &[[Vec2; 3]], smooth: bool) 
 
 /// A clipped checker grid on the cage. A separate preview mesh keeps UVs and colours
 /// per corner, including seams where the sculpting mesh shares its positions.
-pub(crate) fn checker_mesh(
+pub fn checker_mesh(
     mesh: &crate::mesh::SculptMesh,
     uvs: &[[Vec2; 3]],
     mapped: &[u8],

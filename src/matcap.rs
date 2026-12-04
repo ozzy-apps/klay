@@ -58,7 +58,7 @@ impl Look {
         Look::Normal,
     ];
 
-    /// Its name in the Material palette (`workspace::MATERIALS`, which must match).
+    /// Its name in the Material palette ([`MATERIALS`], which must match).
     #[cfg(test)]
     pub fn name(self) -> &'static str {
         match self {
@@ -311,10 +311,32 @@ pub fn user_count() -> usize {
     users().read().map_or(0, |u| u.len())
 }
 
+/// Materials: Klay's procedural clays, then the MatCaps from [`FIRST`] on (in [`Look::ALL`]
+/// order; the colour is each one's unpainted colour, sRGB). Loaded MatCaps (Material › Load
+/// MatCap) come after the table: see [`material_name`]. The UI's swatches are built from it.
+pub const MATERIALS: [([u8; 3], &str); 16] = [
+    ([199, 158, 128], "Warm clay"),
+    ([156, 163, 171], "Cool clay"),
+    ([182, 112, 90], "Terracotta"),
+    ([184, 174, 152], "Polished bronze"),
+    ([199, 85, 71], "MatCap Red Wax"),
+    ([230, 186, 168], "MatCap Skin"),
+    ([186, 186, 188], "MatCap Gray"),
+    ([241, 239, 237], "MatCap White"),
+    ([211, 208, 205], "MatCap Form"),
+    ([246, 247, 249], "MatCap Chrome"),
+    ([71, 133, 228], "MatCap Toy Plastic"),
+    ([196, 196, 198], "MatCap Studio Gray"),
+    ([238, 237, 234], "MatCap Cavity White"),
+    ([148, 160, 176], "MatCap Slate"),
+    ([101, 101, 104], "MatCap Rim Dark"),
+    ([255, 255, 255], "MatCap Normal"),
+];
+
 /// The name shown for material `material`: `MATERIALS` for the clays and built-in MatCaps,
 /// the file name for a loaded one.
 pub fn material_name(material: usize) -> String {
-    let table = &crate::workspace::MATERIALS;
+    let table = &MATERIALS;
     if let Some((_, name)) = table.get(material) {
         return (*name).to_string();
     }
@@ -467,7 +489,7 @@ pub fn restore(root: &Path) -> Vec<String> {
 }
 
 /// Tests that load or count MatCaps take this, since the loaded MatCaps are shared.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -671,14 +693,14 @@ mod material_table_tests {
 
     #[test]
     fn the_material_palette_lists_every_matcap_in_order() {
-        let table = &crate::workspace::MATERIALS;
+        let table = &MATERIALS;
         assert_eq!(table.len(), FIRST + Look::ALL.len());
         for (i, look) in Look::ALL.iter().enumerate() {
             let (swatch, name) = table[FIRST + i];
             assert_eq!(name, look.name());
             // The swatch is the unpainted colour in sRGB.
             let b = look.base();
-            for (c, l) in [swatch.r(), swatch.g(), swatch.b()].into_iter().zip([b.x, b.y, b.z]) {
+            for (c, l) in swatch.into_iter().zip([b.x, b.y, b.z]) {
                 assert!((c as i32 - encode(l) as i32).abs() <= 1, "{name}");
             }
         }

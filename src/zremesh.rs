@@ -838,7 +838,7 @@ fn merge_doublets(quads: &mut Vec<[u32; 4]>) -> usize {
 }
 
 /// A model's triangles by grid cell, for the nearest point of its surface.
-pub(crate) struct TriGrid {
+pub struct TriGrid {
     cell: f32,
     cells: HashMap<(i32, i32, i32), Vec<u32>>,
 }
@@ -856,7 +856,7 @@ impl TriGrid {
     }
 
     /// Over plain triangles.
-    pub(crate) fn from_tris(p: &[Vec3], t: &[[u32; 3]], cell: f32) -> Self {
+    pub fn from_tris(p: &[Vec3], t: &[[u32; 3]], cell: f32) -> Self {
         Self::build(cell, t.len(), &|i| Some([p[t[i][0] as usize], p[t[i][1] as usize], p[t[i][2] as usize]]))
     }
 
@@ -887,7 +887,7 @@ impl TriGrid {
     }
 
     /// The same over the plain triangles the grid was built from.
-    pub(crate) fn closest_tris(&self, p: &[Vec3], t: &[[u32; 3]], q: Vec3) -> Option<(Vec3, u32)> {
+    pub fn closest_tris(&self, p: &[Vec3], t: &[[u32; 3]], q: Vec3) -> Option<(Vec3, u32)> {
         self.search(q, &|i| [p[t[i as usize][0] as usize], p[t[i as usize][1] as usize], p[t[i as usize][2] as usize]])
     }
 

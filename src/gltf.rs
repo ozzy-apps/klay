@@ -342,7 +342,7 @@ pub fn write<W: Write>(mut w: W, nodes: &[Node], opts: &Options) -> io::Result<S
 }
 
 /// The JSON and BIN chunks of a GLB (tests, and the app's start-up check).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn chunks(bytes: &[u8]) -> Result<(&str, &[u8]), String> {
     let word = |at: usize| -> Result<u32, String> {
         bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| format!("cut short at byte {at}"))
@@ -367,7 +367,7 @@ pub fn chunks(bytes: &[u8]) -> Result<(&str, &[u8]), String> {
 }
 
 /// A small JSON reader for the tests, enough to look into the files Klay writes.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod json {
     #[derive(Clone, Debug, PartialEq)]
     pub enum Value {

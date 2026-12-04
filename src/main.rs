@@ -1,73 +1,70 @@
 mod branding;
-mod brush_asset;
+use klay_core::brush_asset;
 mod brush_preset;
-mod asset_library;
-mod alpha_library;
+use klay_core::asset_library;
 mod brush_preview;
-mod model_import;
+use klay_core::model_import;
 mod model_thumbnail;
-mod paint;
-mod camera;
-mod mask;
-mod matcap;
-mod surface_tools;
-mod symmetry;
-mod detail_brush;
-mod curve;
-mod curve_tube;
-mod cut;
-mod deform;
-mod dynamics;
-mod fiber;
+use klay_core::paint;
+use klay_core::camera;
+use klay_core::mask;
+use klay_core::matcap;
+use klay_core::surface_tools;
+use klay_core::symmetry;
+use klay_core::detail_brush;
+use klay_core::curve;
+use klay_core::curve_tube;
+use klay_core::cut;
+use klay_core::deform;
+use klay_core::dynamics;
+use klay_core::fiber;
 mod file_dialog;
 #[cfg(feature = "strata")]
 mod strata_bridge;
-mod gizmo;
+use klay_core::gizmo;
 mod inca_bridge;
-mod insert_mesh;
-mod jobs;
-mod sculptris;
-mod spotlight;
-mod reference;
-mod fx;
-mod boolean;
-mod bpr;
-mod zremesh;
-mod crease;
-mod reconstruct;
-mod project_all;
+use klay_core::insert_mesh;
+use klay_core::jobs;
+use klay_core::sculptris;
+use klay_core::spotlight;
+use klay_core::reference;
+use klay_core::fx;
+use klay_core::boolean;
+use klay_core::bpr;
+use klay_core::zremesh;
+use klay_core::crease;
+use klay_core::project_all;
 mod retopo;
-mod quad_subdiv;
-mod bake;
+use klay_core::bake;
 mod bake_batch;
-mod decimate;
-mod dynamic;
-mod uv;
-mod zmodeler;
-mod layers;
-mod obj;
-mod gltf;
-mod panel;
-mod pressure;
-mod print;
-mod stl;
-mod subtool_ops;
-mod repair;
+use klay_core::decimate;
+use klay_core::dynamic;
+use klay_core::uv;
+use klay_core::zmodeler;
+use klay_core::layers;
+use klay_core::obj;
+use klay_core::gltf;
+use klay_core::panel;
+use klay_core::pressure;
+use klay_core::print;
+use klay_core::stl;
+use klay_core::subtool_ops;
+use klay_core::repair;
 mod native_tests;
-mod mesh;
-mod multires;
-mod polygroup;
-mod primitive;
-mod project;
+use klay_core::mesh;
+use klay_core::multires;
+use klay_core::polygroup;
+use klay_core::primitive;
+use klay_core::project;
 mod render;
-mod sculpt;
-mod selection_set;
-mod subtool;
+use klay_core::sculpt;
+use klay_core::selection_set;
+use klay_core::subtool;
 mod tablet;
 mod update;
-mod transform;
-mod wedge;
-mod zsphere;
+use klay_core::transform;
+use klay_core::wedge;
+use klay_core::zsphere;
 mod workspace;
 
 use camera::Camera;
@@ -11619,17 +11616,7 @@ fn auto_name_number(name: &str) -> Option<&str> {
     (known && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(number)
 }
 
-fn fmt_count(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(' ');
-        }
-        out.push(c);
-    }
-    out
-}
+use klay_core::fmt_count;
 
 fn arc(a0: f32, a1: f32, radius: f32, n: usize) -> Vec<Vec2> {
     (0..n)

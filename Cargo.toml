@@ -5,7 +5,14 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/ozzy-apps/klay"
 
+[workspace]
+# klay-core: the sculpting engine, shared with Inca. The bridge crates are path dependencies
+# and join automatically.
+members = ["crates/klay-core"]
+
 [dependencies]
+# The sculpting engine (src/klay_core.rs): shared with Inca's Sculpt mode.
+klay-core = { path = "crates/klay-core" }
 egui = { version = "0.37", features = ["default_fonts"] }
 egui-wgpu = { version = "0.37", features = ["winit", "x11", "wayland"] }
 egui-winit = "0.37"
@@ -27,6 +34,9 @@ rfd = "0.17.2"
 inca-klay-bridge = { path = "crates/klay-bridge" }
 # Send to Strata (3D Print): only with `--features strata`.
 strata-bridge = { path = "crates/strata-bridge", optional = true }
+
+[dev-dependencies]
+klay-core = { path = "crates/klay-core", features = ["test-support"] }
 
 [features]
 # The direct Klay -> Strata bridge (3D Print > Strata). Off by default: release packages

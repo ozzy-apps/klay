@@ -4,11 +4,7 @@ use egui::{Color32, ColorImage};
 use glam::{Mat3, Vec2, Vec3};
 use std::path::Path;
 
-pub(crate) struct Geometry {
-    pub positions: Vec<Vec3>,
-    pub indices: Vec<u32>,
-    pub colors: Vec<[u8; 4]>,
-}
+pub(crate) use crate::multires::Geometry;
 
 pub fn is_model(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {

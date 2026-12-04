@@ -1,0 +1,29 @@
+[package]
+name = "klay-core"
+# Keep in step with Klay's own version: glTF exports name it as their generator.
+version = "0.51.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/ozzy-apps/klay"
+description = "Klay's sculpting engine: mesh, multires, brushes, masking, layers, remeshers, import/export. No window, GPU or UI."
+
+[lib]
+name = "klay_core"
+# The engine's sources stay in Klay's src/ next to the app, so branches that edit them still
+# merge cleanly. The crate root is src/klay_core.rs; Klay's main.rs re-exports its modules.
+path = "../../src/klay_core.rs"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+gltf = { version = "1.4.1", default-features = false, features = ["names", "utils"] }
+ufbx = "0.11.5"
+base64 = "0.22"
+percent-encoding = "2.3"
+rayon = "1.12"
+bytemuck = { version = "1.25", features = ["derive"] }
+log = "0.4"
+
+[features]
+# Helpers that Klay's own tests use (OBJ dumps, glTF chunk readers, the MatCap test lock).
+test-support = []

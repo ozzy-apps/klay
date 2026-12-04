@@ -132,7 +132,7 @@ impl Level {
 }
 
 /// Loop's weight for the ring of an even vertex of valence `n`.
-pub(crate) fn loop_beta(n: usize) -> f32 {
+pub fn loop_beta(n: usize) -> f32 {
     static TABLE: LazyLock<[f32; 64]> = LazyLock::new(|| std::array::from_fn(loop_beta_exact));
     if n < 64 { TABLE[n] } else { loop_beta_exact(n) }
 }
@@ -994,10 +994,17 @@ struct PackedLevel {
     offsets: Vec<Vec<Vec3>>,
 }
 
+/// Plain triangles for previews (LightBox thumbnails): positions, indices and colours.
+pub struct Geometry {
+    pub positions: Vec<Vec3>,
+    pub indices: Vec<u32>,
+    pub colors: Vec<[u8; 4]>,
+}
+
 impl Packed {
     /// Rebuild at most a small prefix for LightBox. Dense base meshes can be rendered
     /// directly from their packed triangles without allocating sculpting adjacency.
-    pub(crate) fn into_preview_geometry(self) -> Result<crate::model_thumbnail::Geometry, String> {
+    pub fn into_preview_geometry(self) -> Result<Geometry, String> {
         const PREVIEW_VERTICES: usize = 160_000;
         let level = (0..=self.active)
             .rev()
@@ -1007,8 +1014,7 @@ impl Packed {
     }
 
     /// Extract visible triangles at the requested level without rebuilding higher levels.
-    pub(crate) fn into_geometry_at(mut self, level: usize) -> Result<crate::model_thumbnail::Geometry, String> {
-        use crate::model_thumbnail::Geometry;
+    pub fn into_geometry_at(mut self, level: usize) -> Result<Geometry, String> {
 
         if level == 0 {
             let mut indices = self.indices;

@@ -385,7 +385,7 @@ pub fn parse(text: &str) -> Result<Imported, String> {
 }
 
 /// Ear-clip a polygon given by its corners (in order) into corner-index triangles.
-pub(crate) fn triangulate(points: &[Vec3]) -> Vec<[usize; 3]> {
+pub fn triangulate(points: &[Vec3]) -> Vec<[usize; 3]> {
     let normal: Vec3 = points
         .iter()
         .zip(points.iter().cycle().skip(1))

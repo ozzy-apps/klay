@@ -55,7 +55,7 @@ impl BrushImage {
         ))
     }
 
-    pub(crate) fn from_pixels(
+    pub fn from_pixels(
         name: String,
         source: Option<std::path::PathBuf>,
         width: usize,

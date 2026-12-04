@@ -1053,27 +1053,20 @@ pub struct TabletPressure {
     pub intensity_curve: crate::pressure::PressureCurve,
 }
 
-/// Materials: Klay's procedural clays, then the MatCaps from `matcap::FIRST` on (in
+/// Materials as egui colours, from [`crate::matcap::MATERIALS`]: Klay's procedural clays, then the MatCaps from `matcap::FIRST` on (in
 /// `matcap::Look::ALL` order; the colour is each one's unpainted colour, sRGB). Loaded
 /// MatCaps (Material › Load MatCap) come after the table: see [`material_name`].
-pub const MATERIALS: [(Color32, &str); 16] = [
-    (Color32::from_rgb(199, 158, 128), "Warm clay"),
-    (Color32::from_rgb(156, 163, 171), "Cool clay"),
-    (Color32::from_rgb(182, 112, 90), "Terracotta"),
-    (Color32::from_rgb(184, 174, 152), "Polished bronze"),
-    (Color32::from_rgb(199, 85, 71), "MatCap Red Wax"),
-    (Color32::from_rgb(230, 186, 168), "MatCap Skin"),
-    (Color32::from_rgb(186, 186, 188), "MatCap Gray"),
-    (Color32::from_rgb(241, 239, 237), "MatCap White"),
-    (Color32::from_rgb(211, 208, 205), "MatCap Form"),
-    (Color32::from_rgb(246, 247, 249), "MatCap Chrome"),
-    (Color32::from_rgb(71, 133, 228), "MatCap Toy Plastic"),
-    (Color32::from_rgb(196, 196, 198), "MatCap Studio Gray"),
-    (Color32::from_rgb(238, 237, 234), "MatCap Cavity White"),
-    (Color32::from_rgb(148, 160, 176), "MatCap Slate"),
-    (Color32::from_rgb(101, 101, 104), "MatCap Rim Dark"),
-    (Color32::from_rgb(255, 255, 255), "MatCap Normal"),
-];
+pub const MATERIALS: [(Color32, &str); 16] = {
+    let src = crate::matcap::MATERIALS;
+    let mut out = [(Color32::WHITE, ""); 16];
+    let mut i = 0;
+    while i < src.len() {
+        let ([r, g, b], name) = src[i];
+        out[i] = (Color32::from_rgb(r, g, b), name);
+        i += 1;
+    }
+    out
+};
 
 /// Top-shelf edit mode (ZBrush: Q / W / E / R). Draw sculpts; Move, Scale and Rotate drive the
 /// Transpose action line (see `transform.rs`).

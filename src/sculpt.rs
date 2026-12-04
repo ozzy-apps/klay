@@ -557,7 +557,7 @@ impl History {
     }
 
     /// Bytes the last undo step holds.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn bytes_last(&self) -> usize {
         self.undo.last().map_or(0, step_bytes)
     }

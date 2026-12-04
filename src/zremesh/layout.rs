@@ -39,7 +39,7 @@ thread_local! {
 /// Planning on this thread gives up `secs` seconds from now, unless a deadline is already
 /// running (a plan inside a plan keeps the outer one). True if this call set it, and so
 /// should clear it with `clear_deadline` when done.
-pub(crate) fn set_deadline(secs: u32) -> bool {
+pub fn set_deadline(secs: u32) -> bool {
     DEADLINE.with(|d| {
         if d.get().is_some() {
             return false;
@@ -50,12 +50,12 @@ pub(crate) fn set_deadline(secs: u32) -> bool {
 }
 
 /// No deadline on this thread.
-pub(crate) fn clear_deadline() {
+pub fn clear_deadline() {
     DEADLINE.with(|d| d.set(None));
 }
 
 /// The deadline has passed.
-pub(crate) fn past_deadline() -> bool {
+pub fn past_deadline() -> bool {
     DEADLINE.with(|d| d.get().is_some_and(|(t, _)| std::time::Instant::now() > t))
 }
 

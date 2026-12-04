@@ -78,13 +78,13 @@ impl Settings {
         if self.z_up { Vec3::new(e.x, e.z, e.y) } else { e }
     }
 
-    pub(crate) fn encode(&self) -> String {
+    pub fn encode(&self) -> String {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         format!("print|{}|{:.6}|{}|{}|{}\n", self.unit.name(), self.scale, self.z_up, clean(&self.slicer).replace('|', "/"), clean(&self.command))
     }
 
     /// From the fields after `print|`; the command may itself hold `|`.
-    pub(crate) fn decode(parts: &[&str]) -> Option<Self> {
+    pub fn decode(parts: &[&str]) -> Option<Self> {
         let [unit, scale, z_up, slicer, command @ ..] = parts else { return None };
         let scale: f32 = scale.parse().ok().filter(|s: &f32| s.is_finite() && *s > 0.0)?;
         Some(Self { unit: Unit::parse(unit)?, scale, z_up: z_up.parse().ok()?, slicer: slicer.to_string(), command: command.join("|") })

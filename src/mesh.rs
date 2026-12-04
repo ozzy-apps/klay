@@ -107,7 +107,7 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    pub(crate) fn new(vert_start: u32, vert_end: u32, tri_start: u32, tri_border: u32, tri_end: u32) -> Self {
+    pub fn new(vert_start: u32, vert_end: u32, tri_start: u32, tri_border: u32, tri_end: u32) -> Self {
         Self {
             vert_start,
             vert_end,
@@ -756,7 +756,7 @@ impl SculptMesh {
     /// another chunk first), and both CSR tables complete. Chunk neighbours, borrowed
     /// vertices and bounds are derived here.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn assemble(
+    pub fn assemble(
         positions: Vec<Vec3>,
         indices: Vec<u32>,
         chunks: Vec<Chunk>,
@@ -785,7 +785,7 @@ impl SculptMesh {
     /// [`assemble`](Self::assemble) without working out chunk neighbours, borrowed vertices
     /// and bounds (the caller sets them).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn assemble_parts(
+    pub fn assemble_parts(
         positions: Vec<Vec3>,
         indices: Vec<u32>,
         chunks: Vec<Chunk>,
@@ -822,7 +822,7 @@ impl SculptMesh {
 
     /// Chunk `ci`'s borrowed vertices (referenced by its triangles, owned by other chunks)
     /// and its neighbouring chunks (sharing an edge), both sorted.
-    pub(crate) fn chunk_links(&self, ci: usize) -> (Vec<u32>, Vec<u32>) {
+    pub fn chunk_links(&self, ci: usize) -> (Vec<u32>, Vec<u32>) {
         let ch = &self.chunks[ci];
         let mut nbs = Vec::new();
         for v in ch.vert_start..ch.vert_end {
@@ -1400,7 +1400,7 @@ impl SculptMesh {
     }
 
     /// The two triangles belonging to each marked quad, indexed by triangle.
-    pub(crate) fn quad_mates(&self) -> Vec<Option<usize>> {
+    pub fn quad_mates(&self) -> Vec<Option<usize>> {
         let mut pending = crate::fx::FxHashMap::default();
         let mut mates = vec![None; self.triangle_count()];
         for (t, &d) in self.quads.iter().enumerate().filter(|&(_, d)| *d != LONE) {
@@ -1425,7 +1425,7 @@ impl SculptMesh {
 
     /// Append this mesh to an OBJ stream as object `name`, with normals. `first` is the
     /// number of vertices already written (OBJ indices are global and 1-based).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn write_obj<W: std::io::Write>(&self, w: &mut W, name: &str, first: usize) -> std::io::Result<()> {
         self.write_obj_uv(w, name, first, &[], 0).map(|_| ())
     }
@@ -1433,7 +1433,7 @@ impl SculptMesh {
     /// [`write_obj`](Self::write_obj) with UVs: `uvs` holds one triple per triangle (or is
     /// empty for none), `first_uv` the number of `vt` lines already written. Equal UVs are
     /// written once. Returns how many `vt` lines it wrote.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn write_obj_uv<W: std::io::Write>(&self, w: &mut W, name: &str, first: usize, uvs: &[[glam::Vec2; 3]], first_uv: usize) -> std::io::Result<usize> {
         self.write_obj_layout(w, name, first, uvs, first_uv, None)
     }
@@ -1551,7 +1551,7 @@ impl SculptMesh {
 }
 
 /// Area-weighted vertex normal from the current positions.
-pub(crate) fn vertex_normal(positions: &[Vec3], indices: &[u32], vt_offsets: &[u32], vt_tris: &[u32], v: u32) -> Vec3 {
+pub fn vertex_normal(positions: &[Vec3], indices: &[u32], vt_offsets: &[u32], vt_tris: &[u32], v: u32) -> Vec3 {
     let mut n = Vec3::ZERO;
     let (ta, tb) = (vt_offsets[v as usize] as usize, vt_offsets[v as usize + 1] as usize);
     for &t in &vt_tris[ta..tb] {
@@ -1565,7 +1565,7 @@ pub(crate) fn vertex_normal(positions: &[Vec3], indices: &[u32], vt_offsets: &[u
 }
 
 /// Whether triangle `tri` has a vertex outside `[vert_start, vert_end)`.
-pub(crate) fn crosses_chunk(tri: &[u32], vert_start: u32, vert_end: u32) -> bool {
+pub fn crosses_chunk(tri: &[u32], vert_start: u32, vert_end: u32) -> bool {
     tri.iter().any(|&v| v < vert_start || v >= vert_end)
 }
 
@@ -1686,7 +1686,7 @@ fn chunk_bounds(ch: &Chunk, positions: &[Vec3]) -> Aabb {
 }
 
 /// Split a slice into disjoint mutable sub-slices for ascending, non-overlapping ranges.
-pub(crate) fn split_ranges<'a, T>(
+pub fn split_ranges<'a, T>(
     data: &'a mut [T],
     ranges: impl Iterator<Item = (usize, usize)>,
 ) -> Vec<&'a mut [T]> {
@@ -1735,7 +1735,7 @@ fn partition_vertices(positions: &[Vec3]) -> Vec<Vec<u32>> {
 
 /// Recursive median split of `ids` (indices into `positions`) into groups of at most
 /// [`CHUNK_TARGET`] vertices. An empty input gives no groups.
-pub(crate) fn partition_ids(ids: Vec<u32>, positions: &[Vec3]) -> Vec<Vec<u32>> {
+pub fn partition_ids(ids: Vec<u32>, positions: &[Vec3]) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
     if ids.is_empty() {
         return out;

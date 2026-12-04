@@ -45,7 +45,7 @@ pub struct Layers {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Recording {
-    pub(crate) positions: Vec<Vec3>,
+    pub positions: Vec<Vec3>,
     paint: Vec<[u8; 4]>,
     mask: Vec<u8>,
 }

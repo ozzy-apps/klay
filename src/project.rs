@@ -252,7 +252,7 @@ pub fn write_pictures<W: Write>(w: W, tools: &[(&str, bool, &Packed)], extras: &
 }
 
 /// Serialise in the layout of `version` for compatibility fixtures.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn write_version<W: Write>(w: W, tools: &[(&str, bool, &Packed)], active: usize, version: u32) -> io::Result<W> {
     write_full(w, tools, &[], active, version, &Pictures::default())
 }
