@@ -1079,6 +1079,12 @@ The user shared four reference images of hand-made / Quad Remesher-quality chara
 - Still open: the rifle and dropship remesh but poorly (rifle 27.8% bad, 706 folded; dropship 23.8%, 397): parts thinner than a quad at 10k; Detect Edges keeps only 4 of 17,020 sharp edges on the Meshy rifle (clean_lines drops nearly all of Meshy's broken edges), so hard surfaces get no edge loops. The brute's limbs are not tubes (length under 1.2 × girth: bulky arms, short legs); grey's face is too far from human proportions for the nest (falls back to the old eye and mouth insets) and its body overshoots the count (15.6k for 10k).
 - Verified: all 469 tests; six shapes, bust, bust loops, blob eyes identical; T-pose 5k/10k/20k byte-identical to the committed default.
 
+## Step 126 — Session, slice 5: layers and Fill Color (2026-12-04)
+
+- **On `Session`:** `LayerOp` (moved from main.rs; Klay re-exports it) and `layer_op(op) -> Result<Option<index>, why>` (New, Delete, Bake, Bake all, Rec, show/hide, Intensity while dragging and IntensityDone for its undo step; on the highest level only). `fill_color(color)` polypaints the active level as one undo step. Polypaint strokes were already on the stroke pipeline: a `Brush { kind: Paint, paint: true, sculpt: false, color, rgb_intensity }` paints without moving the surface and its paint goes into the stroke's undo step.
+- **Klay's App** calls them and keeps `workspace.layer_selected` and the GPU side.
+- **Tests:** 3 new `session::tests` (a recorded layer scaled by intensity, undone, baked; layers wait for the top level and Fill paints and undoes; a paint stroke colours without moving). `cargo test -p klay-core`: 338 passed. `cargo test --bin klay`: 164 passed, the same 3 pre-existing failures. `--selftest-paint` passes.
+
 ## Step 125 — Session, slice 4: topology jobs (Remesh, ZRemesher, Decimation, Del levels) (2026-12-04)
 
 - **`klay_core::jobs::Job<T>`:** a job on its own thread with the key it was started on (`Session::job_key`: subtool, edit count, level); `spawn`, `poll(wait)`, `cancel`, `secs`.

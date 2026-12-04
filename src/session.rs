@@ -151,6 +151,22 @@ pub fn guide_lines(guides: &[crate::curve::Curve]) -> Vec<Vec<Vec3>> {
     guides.iter().flat_map(|g| g.pieces.iter().map(|p| g.points[p.clone()].to_vec())).collect()
 }
 
+/// Mesh › Layers operations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LayerOp {
+    New,
+    Delete(usize),
+    Bake(usize),
+    BakeAll,
+    /// Start or stop recording into the layer.
+    Rec(usize),
+    /// Show or hide the layer.
+    Eye(usize),
+    /// Intensity while the slider moves, and on release with the value it started from.
+    Intensity(usize, f32),
+    IntensityDone(usize, f32),
+}
+
 /// One undo or redo step that was taken.
 #[derive(Clone, Copy, Debug)]
 pub struct HistoryStepped {
@@ -890,6 +906,88 @@ impl Session {
             fmt_count(self.doc.vertex_counts()[0])
         ))
     }
+
+    /// Mesh › Layers (ZBrush: Tool › Layers), on the highest subdivision level: each
+    /// change is one undo step. `Ok(Some(i))` when the layers changed (`i`: the new layer
+    /// for New, else the layer the op was on), `Ok(None)` for nothing to do or an intensity
+    /// still moving, or why not.
+    pub fn layer_op(&mut self, op: LayerOp) -> Result<Option<usize>, String> {
+        if self.doc.active() != self.doc.top() {
+            return Err("Layers work at the highest subdivision level · D or the level bar".into());
+        }
+        self.doc.freeze_layers();
+        let mut target = self.doc.layers.clone();
+        let count = target.list.len();
+        let valid = |i: usize| i < count;
+        // Removing layer `i` shifts the recording index.
+        let without = |t: &mut crate::layers::Layers, i: usize| {
+            t.list.remove(i);
+            t.rec = match t.rec.take() {
+                Some((r, _)) if r == i => None,
+                Some((r, b)) if r > i => Some((r - 1, b)),
+                other => other,
+            };
+        };
+        let (reshape, name, at) = match op {
+            LayerOp::New => {
+                let n = self.doc.mesh().vertex_count();
+                let number = (1..).find(|k| !target.list.iter().any(|l| l.name == format!("Layer {k}"))).unwrap();
+                target.list.push(crate::layers::SculptLayer { name: format!("Layer {number}"), delta: vec![Vec3::ZERO; n], intensity: 1.0, visible: true, paint: Vec::new(), mask: Vec::new() });
+                target.rec = Some((target.list.len() - 1, crate::layers::Recording::default()));
+                (true, "New layer", target.list.len() - 1)
+            }
+            LayerOp::Delete(i) if valid(i) => {
+                without(&mut target, i);
+                (true, "Delete layer", i)
+            }
+            LayerOp::Bake(i) if valid(i) => {
+                without(&mut target, i);
+                (false, "Bake layer", i)
+            }
+            LayerOp::BakeAll if count > 0 => {
+                target = crate::layers::Layers::default();
+                (false, "Bake all layers", 0)
+            }
+            LayerOp::Rec(i) if valid(i) => {
+                target.rec = if target.rec.as_ref().is_some_and(|(r, _)| *r == i) { None } else { Some((i, crate::layers::Recording::default())) };
+                (true, "Record", i)
+            }
+            LayerOp::Eye(i) if valid(i) => {
+                target.list[i].visible = !target.list[i].visible;
+                (true, "Show / hide layer", i)
+            }
+            LayerOp::Intensity(i, v) if valid(i) => {
+                self.doc.set_layer_intensity(i, v.clamp(-1.0, 2.0));
+                return Ok(Some(i));
+            }
+            LayerOp::IntensityDone(i, start) if valid(i) => {
+                if (self.doc.layers.list[i].intensity - start).abs() > 1e-6 {
+                    self.history.push(UndoStep::LayerIntensity { index: i, intensity: start });
+                }
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        };
+        let old = self.doc.swap_layers(target, reshape);
+        self.history.push(UndoStep::Layers { state: Box::new(old), reshape });
+        self.history.name_last(name);
+        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        Ok(Some(at))
+    }
+
+    /// Color › FillObject: polypaint the whole active level with `color`, as one undo step.
+    /// False when it already was that colour.
+    pub fn fill_color(&mut self, color: [u8; 3]) -> bool {
+        let level = self.doc.active();
+        let before = crate::paint::fill(self.doc.mesh_mut(), color);
+        if before.is_empty() {
+            return false;
+        }
+        let step = self.doc.finish_paint(level, before);
+        self.history.push(UndoStep::Paint(step));
+        self.history.name_last("Fill Color");
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1158,6 +1256,51 @@ mod tests {
         assert!(msg.starts_with("Del Lower: 1 level deleted"), "{msg}");
         assert_eq!(s.doc.count(), 1);
         assert!(s.topology_work(TopologyOp::Remesh(Default::default())).is_ok());
+    }
+
+    #[test]
+    fn a_recorded_layer_holds_the_stroke_and_its_intensity_scales_it() {
+        let mut s = sphere(24);
+        assert!(s.layer_op(LayerOp::New).unwrap().is_some());
+        let before = s.mesh().positions.clone();
+        let brush = Brush { kind: BrushKind::Inflate, radius: 0.4, strength: 0.8, ..Brush::default() };
+        drag(&mut s, brush, settings());
+        let moved = |s: &Session| s.mesh().positions.iter().zip(&before).map(|(a, b)| a.distance(*b)).fold(0.0f32, f32::max);
+        let full = moved(&s);
+        assert!(full > 1e-3);
+        s.layer_op(LayerOp::Rec(0)).unwrap();
+        s.layer_op(LayerOp::Intensity(0, 0.0)).unwrap();
+        assert!(moved(&s) < full * 0.05, "intensity 0 takes the layer out: {}", moved(&s));
+        s.layer_op(LayerOp::IntensityDone(0, 1.0)).unwrap();
+        s.history_step(true).unwrap();
+        assert!((moved(&s) - full).abs() < full * 0.05, "undo puts the intensity back");
+        s.layer_op(LayerOp::BakeAll).unwrap();
+        assert!(s.doc.layers.list.is_empty());
+    }
+
+    #[test]
+    fn layers_wait_for_the_highest_level_and_fill_paints_everything() {
+        let mut s = sphere(24);
+        assert!(s.divide(true, false).is_ok());
+        s.set_level(0).unwrap();
+        assert!(s.layer_op(LayerOp::New).is_err());
+        assert!(s.fill_color([200, 40, 40]));
+        assert!(!s.fill_color([200, 40, 40]), "already that colour");
+        assert!(s.mesh().colors.iter().all(|c| c[3] == 255 && c[0] > c[1]));
+        s.history_step(true).unwrap();
+        assert!(s.mesh().colors.iter().all(|c| c[3] == 0), "undo takes the paint off");
+    }
+
+    #[test]
+    fn a_paint_stroke_colours_the_surface_without_moving_it() {
+        let mut s = sphere(48);
+        let before = s.mesh().positions.clone();
+        let brush = Brush { kind: BrushKind::Paint, radius: 0.2, paint: true, sculpt: false, color: [30, 90, 220], rgb_intensity: 1.0, ..Brush::default() };
+        drag(&mut s, brush, settings());
+        assert_eq!(s.mesh().positions, before);
+        assert!(s.mesh().colors.iter().any(|c| c[3] > 0 && c[2] > c[0]), "blue paint landed");
+        s.history_step(true).unwrap();
+        assert!(s.mesh().colors.iter().all(|c| c[3] == 0));
     }
 }
 

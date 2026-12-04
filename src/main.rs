@@ -261,21 +261,7 @@ enum DocOp {
     ExportGltf { all: bool },
 }
 
-/// Mesh › Layers operations.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum LayerOp {
-    New,
-    Delete(usize),
-    Bake(usize),
-    BakeAll,
-    /// Start or stop recording into the layer.
-    Rec(usize),
-    /// Show or hide the layer.
-    Eye(usize),
-    /// Intensity while the slider moves, and on release with the value it started from.
-    Intensity(usize, f32),
-    IntensityDone(usize, f32),
-}
+pub use klay_core::session::LayerOp;
 
 /// Mesh › Morph Target operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4548,73 +4534,18 @@ impl App {
         if self.busy() {
             return;
         }
-        if self.session.doc.active() != self.session.doc.top() {
-            self.workspace.notify("Layers work at the highest subdivision level · D or the SDiv slider");
-            return;
-        }
-        self.session.doc.freeze_layers();
-        let current = self.session.doc.layers.clone();
-        let mut target = current.clone();
-        let count = target.list.len();
-        let valid = |i: usize| i < count;
-        // Removing layer `i` shifts the recording index.
-        let without = |t: &mut layers::Layers, i: usize| {
-            t.list.remove(i);
-            t.rec = match t.rec.take() {
-                Some((r, _)) if r == i => None,
-                Some((r, b)) if r > i => Some((r - 1, b)),
-                other => other,
-            };
-        };
-        let (reshape, name) = match op {
-            LayerOp::New => {
-                let n = self.session.doc.mesh().vertex_count();
-                let number = (1..).find(|k| !target.list.iter().any(|l| l.name == format!("Layer {k}"))).unwrap();
-                target.list.push(layers::SculptLayer { name: format!("Layer {number}"), delta: vec![Vec3::ZERO; n], intensity: 1.0, visible: true, paint: Vec::new(), mask: Vec::new() });
-                target.rec = Some((target.list.len() - 1, layers::Recording::default()));
-                self.workspace.layer_selected = target.list.len() - 1;
-                (true, "New layer")
-            }
-            LayerOp::Delete(i) if valid(i) => {
-                without(&mut target, i);
-                (true, "Delete layer")
-            }
-            LayerOp::Bake(i) if valid(i) => {
-                without(&mut target, i);
-                (false, "Bake layer")
-            }
-            LayerOp::BakeAll if count > 0 => {
-                target = layers::Layers::default();
-                (false, "Bake all layers")
-            }
-            LayerOp::Rec(i) if valid(i) => {
-                target.rec = if target.rec.as_ref().is_some_and(|(r, _)| *r == i) { None } else { Some((i, layers::Recording::default())) };
-                (true, "Record")
-            }
-            LayerOp::Eye(i) if valid(i) => {
-                target.list[i].visible = !target.list[i].visible;
-                (true, "Show / hide layer")
-            }
-            LayerOp::Intensity(i, v) if valid(i) => {
-                self.session.doc.set_layer_intensity(i, v.clamp(-1.0, 2.0));
-                self.show_active_level();
-                return;
-            }
-            LayerOp::IntensityDone(i, start) if valid(i) => {
-                if (self.session.doc.layers.list[i].intensity - start).abs() > 1e-6 {
-                    self.session.history.push(UndoStep::LayerIntensity { index: i, intensity: start });
+        match self.session.layer_op(op) {
+            Ok(Some(selected)) => {
+                if matches!(op, LayerOp::New) {
+                    self.workspace.layer_selected = selected;
                 }
-                return;
+                let n = self.session.doc.layers.list.len();
+                self.workspace.layer_selected = self.workspace.layer_selected.min(n.saturating_sub(1));
+                self.show_active_level();
             }
-            _ => return,
-        };
-        let old = self.session.doc.swap_layers(target, reshape);
-        self.session.history.push(UndoStep::Layers { state: Box::new(old), reshape });
-        self.session.history.name_last(name);
-        let selected = &mut self.workspace.layer_selected;
-        *selected = (*selected).min(self.session.doc.layers.list.len().saturating_sub(1));
-        self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
-        self.show_active_level();
+            Ok(None) => {}
+            Err(why) => self.workspace.notify(why),
+        }
     }
 
     fn save_selection_set(&mut self, name: String) {
@@ -7696,15 +7627,10 @@ impl App {
         if self.busy() || self.job_blocks("Fill Color") {
             return;
         }
-        let level = self.session.doc.active();
-        let before = paint::fill(self.session.doc.mesh_mut(), self.session.brush.color);
-        if before.is_empty() {
-            return;
+        let color = self.session.brush.color;
+        if self.session.fill_color(color) {
+            self.workspace.notify("Filled the active SubTool");
         }
-        let step = self.session.doc.finish_paint(level, before);
-        self.session.history.push(UndoStep::Paint(step));
-        self.session.history.name_last("Fill Color");
-        self.workspace.notify("Filled the active SubTool");
     }
 
     fn commit_stroke(&mut self, stroke: Stroke, level: usize) {
