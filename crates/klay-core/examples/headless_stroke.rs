@@ -22,7 +22,7 @@ fn main() {
 
     // The host's camera and an 800 × 600 canvas.
     let camera = Camera { yaw: 0.0, pitch: 0.0, aspect: 800.0 / 600.0, ..Camera::new() };
-    let view = View { camera: &camera, size: Vec2::new(800.0, 600.0), origin: Vec2::ZERO };
+    let view = View::from_camera(&camera, Vec2::new(800.0, 600.0), Vec2::ZERO);
     let brush = Brush { kind: BrushKind::ClayBuildup, radius: 0.2, strength: 0.6, ..Brush::default() };
     let settings = StrokeSettings {
         invert: false,

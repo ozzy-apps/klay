@@ -1079,6 +1079,15 @@ The user shared four reference images of hand-made / Quad Remesher-quality chara
 - Still open: the rifle and dropship remesh but poorly (rifle 27.8% bad, 706 folded; dropship 23.8%, 397): parts thinner than a quad at 10k; Detect Edges keeps only 4 of 17,020 sharp edges on the Meshy rifle (clean_lines drops nearly all of Meshy's broken edges), so hard surfaces get no edge loops. The brute's limbs are not tubes (length under 1.2 × girth: bulky arms, short legs); grey's face is too far from human proportions for the nest (falls back to the old eye and mouth insets) and its body overshoots the count (15.6k for 10k).
 - Verified: all 469 tests; six shapes, bust, bust loops, blob eyes identical; T-pose 5k/10k/20k byte-identical to the committed default.
 
+## Step 124 — Host-ready Session: matrix View and polygon I/O (2026-12-04, branch `klay-core`, merged to `main`)
+
+Groundwork for Inca's Sculpt mode (phase 4). No behaviour change in Klay.
+
+- **`session::View` is matrices now:** `view_proj`, `eye`, `forward`, `right`, `up`, `size`, `origin`. `View::from_camera(&Camera, size, origin)` is Klay's (rays are computed exactly as `Camera::ray`). `View::in_object(world)` gives the same view in an object's own space, for a host whose sculpted object is moved, turned or scaled. `View::pixel_size_at(point)` unprojects one pixel at the point's depth (the same as `Camera::pixel_size_at` for Klay's camera; a test checks it). `Uniforms::for_view` takes a `View`.
+- **`klay_core::polygons`** (moved from Klay's Inca bridge): `Polygons` (the bridge wire mesh's fields as plain arrays), `polygons()`/`topology()` (original polygons, quad pairs or triangles), `to_polygons()` and `imported()`, `straight`/`premultiplied`. Klay's bridge converts `wire::Mesh` ↔ `Polygons` around them, so a host with its own copy of the wire crate never links two of them.
+- **`Session::from_polygons(&Polygons, name, budget)`** imports a host mesh (quad pairs, original polygons kept); **`Session::to_polygons()`** gives the active level back (original polygons at the base while they fit, quad pairs above). `Session::with_doc(doc, name)` wraps an existing stack.
+- **Tests:** 3 new (polygon round trip with an n-gon, host mesh in and out of a Session, a view in an object's space casting the same ray with the right pixel size). `cargo test -p klay-core`: 332 passed. `cargo test --bin klay`: 164 passed (bridge tests included), the same 3 pre-existing failures. Self-tests surface, sculptris, mask and brushes pass.
+
 ## Step 123 — Phase 3: the mesh renderer on a host's device (2026-12-04, branch `klay-core`)
 
 The renderer no longer needs Klay's window. No behaviour change in Klay.

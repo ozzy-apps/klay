@@ -6,6 +6,7 @@
 //! camera that turns them into rays, and draws what the session changed.
 
 use crate::camera::Camera;
+use crate::polygons::{self, Polygons};
 use crate::fmt_count;
 use crate::mask::{self, MaskData, MaskOp, MaskStroke};
 use crate::mesh::SculptMesh;
@@ -16,7 +17,7 @@ use crate::subtool::SubTool;
 use crate::surface_tools::{self, Gesture, Screen};
 use crate::symmetry::{Axis, MirrorPlane, Symmetry};
 use crate::transform::Affine;
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,27 +27,66 @@ use std::time::Instant;
 /// at the highest Detail cannot outgrow memory.
 pub const SCULPTRIS_MAX_VERTICES: usize = 8_000_000;
 
-/// The host's view: its camera and where its canvas is, in the pixels pointer positions
-/// come in (Klay: window pixels, with the canvas at `origin`).
-#[derive(Clone, Copy)]
-pub struct View<'a> {
-    pub camera: &'a Camera,
+/// The host's view: its camera as matrices and directions, and where its canvas is in
+/// the pixels pointer positions come in (Klay: window pixels, with the canvas at
+/// `origin`). Everything is in the space of the document's mesh: a host whose object has
+/// its own placement passes [`View::in_object`].
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    pub view_proj: Mat4,
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
     /// Canvas size in pixels.
     pub size: Vec2,
     /// Canvas top-left corner in pointer pixels.
     pub origin: Vec2,
 }
 
-impl View<'_> {
+impl View {
+    /// Klay's orbit camera over a canvas of `size` at `origin`.
+    pub fn from_camera(camera: &Camera, size: Vec2, origin: Vec2) -> Self {
+        View { view_proj: camera.view_proj(), eye: camera.eye(), forward: camera.forward(), right: camera.right(), up: camera.up(), size, origin }
+    }
+
+    /// The same view in the space of an object placed by `world` (object to world).
+    pub fn in_object(&self, world: Mat4) -> Self {
+        let inv = world.inverse();
+        let dir = |v: Vec3| inv.transform_vector3(v).normalize_or(v);
+        View {
+            view_proj: self.view_proj * world,
+            eye: inv.transform_point3(self.eye),
+            forward: dir(self.forward),
+            right: dir(self.right),
+            up: dir(self.up),
+            ..*self
+        }
+    }
+
     /// The camera ray through pointer point `p`.
     pub fn ray(&self, p: Vec2) -> (Vec3, Vec3) {
         let p = p - self.origin;
-        self.camera.ray(p.x, p.y, self.size.x, self.size.y)
+        let ndc_x = (p.x / self.size.x.max(1.0)) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (p.y / self.size.y.max(1.0)) * 2.0;
+        let inv = self.view_proj.inverse();
+        let near = inv.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
+        let far = inv.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+        (near, (far - near).normalize())
+    }
+
+    /// The size of one canvas pixel at `point`, in the view's space.
+    pub fn pixel_size_at(&self, point: Vec3) -> f32 {
+        let ndc = self.view_proj.project_point3(point);
+        let inv = self.view_proj.inverse();
+        let a = inv.project_point3(ndc);
+        let b = inv.project_point3(ndc + Vec3::new(0.0, 2.0 / self.size.y.max(1.0), 0.0));
+        a.distance(b)
     }
 
     /// The projection gesture tools use: canvas pixels (pointer pixels minus `origin`).
     pub fn screen(&self) -> Screen {
-        Screen { matrix: self.camera.view_proj(), size: self.size }
+        Screen { matrix: self.view_proj, size: self.size }
     }
 }
 
@@ -158,6 +198,29 @@ impl Session {
     /// A document of one subtool, `name`, made of `mesh`, with up to `budget` vertices over
     /// all its levels.
     pub fn new(mesh: SculptMesh, name: String, budget: usize) -> Self {
+        Self::with_doc(Multires::new(mesh, budget), name)
+    }
+
+    /// A document of one subtool, `name`, made of polygons (a host's mesh): triangulated
+    /// with quad pairs, the original polygons kept for [`Session::to_polygons`].
+    pub fn from_polygons(mesh: &Polygons, name: String, budget: usize) -> Self {
+        Self::with_doc(polygons::imported(mesh, &[], Mat4::IDENTITY).into_doc(budget), name)
+    }
+
+    /// The active level as polygons: at the base level the original polygons (while they
+    /// still fit) with their UVs, above it quad pairs with smoothed UVs.
+    pub fn to_polygons(&self) -> Polygons {
+        let doc = &self.doc;
+        if doc.active() > 0 {
+            let uvs = doc.subdivided_uvs(doc.active()).unwrap_or_default();
+            polygons::to_polygons(doc.mesh(), None, &uvs, Mat4::IDENTITY)
+        } else {
+            polygons::to_polygons(doc.base_mesh(), Some(&doc.obj_layout), doc.uvs(), Mat4::IDENTITY)
+        }
+    }
+
+    /// A document of one subtool, `name`, with the level stack `doc`.
+    pub fn with_doc(doc: Multires, name: String) -> Self {
         let tool = SubTool {
             id: 1,
             name,
@@ -165,7 +228,7 @@ impl Session {
             transpose_selected: false,
             sets: Vec::new(),
             visible: true,
-            bounds: mesh.bounds(),
+            bounds: doc.bounds(),
             parked: None,
             wedge: false,
             boolean: Default::default(),
@@ -173,7 +236,7 @@ impl Session {
             dynamic: None,
         };
         Self {
-            doc: Multires::new(mesh, budget),
+            doc,
             subtools: vec![tool],
             active_tool: 0,
             next_tool_id: 2,
@@ -303,7 +366,7 @@ impl Session {
     /// stroke's brush at the pen's pressure; a drag brush keeps what it picked up with).
     pub fn stroke_move(&mut self, view: &View, at: Vec2, brush: Brush) -> StrokeStep {
         let mut out = StrokeStep::default();
-        let fwd = view.camera.forward();
+        let fwd = view.forward;
         let ray = view.ray(at);
         let Some(stroke) = self.stroke.as_mut() else {
             return out;
@@ -317,8 +380,8 @@ impl Session {
                 if drag.length() < 2.0 {
                     return out;
                 }
-                brush.radius = drag.length() * view.camera.pixel_size_at(hit, view.size.y);
-                let axis = (view.camera.right() * drag.x - view.camera.up() * drag.y).normalize_or(Vec3::Y);
+                brush.radius = drag.length() * view.pixel_size_at(hit);
+                let axis = (view.right * drag.x - view.up * drag.y).normalize_or(Vec3::Y);
                 ((hit, normal), Some(axis), view.ray(anchor))
             } else {
                 // DragDot: the stamp follows the pointer.
@@ -600,7 +663,7 @@ impl Session {
                 mesh.raycast(o, d).map(|h| plane.distance(h.point).signum())
             })
             .sum();
-        let side = if sum != 0.0 { sum } else { plane.distance(view.camera.eye()) };
+        let side = if sum != 0.0 { sum } else { plane.distance(view.eye) };
         (plane, if side < 0.0 { -1.0 } else { 1.0 })
     }
 
@@ -697,7 +760,7 @@ mod tests {
     /// A stroke across the front, in pointer pixels of a 400 × 400 canvas at (100, 50).
     fn drag(s: &mut Session, brush: Brush, settings: StrokeSettings) -> (Option<Vec3>, bool) {
         let camera = camera();
-        let view = View { camera: &camera, size: Vec2::splat(400.0), origin: Vec2::new(100.0, 50.0) };
+        let view = View::from_camera(&camera, Vec2::splat(400.0), Vec2::new(100.0, 50.0));
         let at = |x: f32| Vec2::new(100.0 + x, 50.0 + 190.0);
         let mut hover = s.stroke_begin(&view, at(170.0), brush, brush, settings).hover;
         let mut retessellated = false;
@@ -783,7 +846,7 @@ mod tests {
     fn a_mask_stroke_masks_under_the_pointer_and_undoes() {
         let mut s = sphere(48);
         let camera = camera();
-        let view = View { camera: &camera, size: Vec2::splat(400.0), origin: Vec2::ZERO };
+        let view = View::from_camera(&camera, Vec2::splat(400.0), Vec2::ZERO);
         let brush = Brush { kind: BrushKind::MaskPen, radius: 0.15, strength: 1.0, ..Brush::default() };
         s.mask_begin(false, false.into(), BrushKind::MaskPen, StampSettings::default());
         for k in 0..10 {
@@ -802,7 +865,7 @@ mod tests {
     fn a_mask_rect_masks_what_it_covers() {
         let mut s = sphere(48);
         let camera = camera();
-        let view = View { camera: &camera, size: Vec2::splat(400.0), origin: Vec2::ZERO };
+        let view = View::from_camera(&camera, Vec2::splat(400.0), Vec2::ZERO);
         let mut g = Gesture::new(BrushKind::MaskRect, Vec2::new(0.0, 0.0), false);
         g.update(Vec2::new(200.0, 400.0), false, false);
         assert!(s.mask_shape(view.screen(), &g, 1.0, Symmetry::default()));
@@ -851,6 +914,41 @@ mod tests {
         let err = s.divide(true, false).unwrap_err();
         assert!(err.starts_with("Next level would have"), "{err}");
         assert_eq!(s.doc.count(), 1);
+    }
+
+    #[test]
+    fn a_host_mesh_goes_in_and_comes_back_with_its_polygons() {
+        let p = Polygons {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [2., 0., 0.], [2., 1., 0.]],
+            face_sizes: vec![4, 4],
+            indices: vec![0, 1, 2, 3, 1, 4, 5, 2],
+            ..Default::default()
+        };
+        let s = Session::from_polygons(&p, "Plane".into(), 1_000_000);
+        assert_eq!(s.mesh().triangle_count(), 4);
+        let back = s.to_polygons();
+        assert_eq!(back.face_sizes, p.face_sizes);
+        let corner = |m: &Polygons, c: usize| m.positions[m.indices[c] as usize];
+        assert!((0..p.indices.len()).all(|c| corner(&back, c) == corner(&p, c)));
+    }
+
+    #[test]
+    fn a_view_in_an_objects_space_casts_the_same_ray() {
+        let camera = camera();
+        let view = View::from_camera(&camera, Vec2::splat(400.0), Vec2::ZERO);
+        let world = Mat4::from_scale_rotation_translation(Vec3::splat(2.0), glam::Quat::from_rotation_y(0.7), Vec3::new(0.5, -0.2, 0.1));
+        let local = view.in_object(world);
+        let p = Vec2::new(230.0, 180.0);
+        let (o, d) = view.ray(p);
+        let (lo, ld) = local.ray(p);
+        assert!(world.transform_point3(lo).distance(o) < 1e-3);
+        assert!(world.transform_vector3(ld).normalize().distance(d) < 1e-4);
+        // A pixel at the target is twice as small in an object scaled by 2.
+        let at = Vec3::ZERO;
+        let ratio = view.pixel_size_at(at) / local.pixel_size_at(world.inverse().transform_point3(at));
+        assert!((ratio - 2.0).abs() < 1e-3, "{ratio}");
+        // Same as the camera's own pixel size.
+        assert!((view.pixel_size_at(at) - camera.pixel_size_at(at, 400.0)).abs() < 1e-5);
     }
 }
 

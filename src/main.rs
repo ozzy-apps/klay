@@ -7577,7 +7577,7 @@ impl App {
         };
         let first = self.session.stroke_pending.take().unwrap_or_else(|| self.at_pressure(brush));
         let (size, origin, cursor) = (self.viewport(), self.canvas_origin(), self.cursor);
-        let view = session::View { camera: &self.camera, size, origin };
+        let view = session::View::from_camera(&self.camera, size, origin);
         let step = self.session.stroke_begin(&view, cursor, brush, first, settings);
         self.after_stroke_step(step, t);
     }
@@ -7713,7 +7713,7 @@ impl App {
         // Pen pressure per dab (drag brushes keep what they picked up with).
         let brush = self.session.stroke_pending.take().unwrap_or_else(|| self.at_pressure(self.session.stroke_brush));
         let (size, origin, cursor) = (self.viewport(), self.canvas_origin(), self.cursor);
-        let view = session::View { camera: &self.camera, size, origin };
+        let view = session::View::from_camera(&self.camera, size, origin);
         let step = self.session.stroke_move(&view, cursor, brush);
         self.after_stroke_step(step, t);
     }
@@ -9465,7 +9465,7 @@ impl App {
 
     /// The half (+1 or -1 along X) a Clip Line was drawn on, for X symmetry.
     fn clip_symmetry(&self, g: &surface_tools::Gesture) -> (symmetry::MirrorPlane, f32) {
-        let view = session::View { camera: &self.camera, size: self.viewport(), origin: self.canvas_origin() };
+        let view = session::View::from_camera(&self.camera, self.viewport(), self.canvas_origin());
         self.session.clip_side(&view, g)
     }
 
@@ -9581,7 +9581,7 @@ impl App {
         let t = Instant::now();
         let brush = self.at_pressure(self.workspace.brush_for(&self.session.brush, self.workspace.mask_brush));
         let (size, origin, cursor) = (self.viewport(), self.canvas_origin(), self.cursor);
-        let view = session::View { camera: &self.camera, size, origin };
+        let view = session::View::from_camera(&self.camera, size, origin);
         let Some(hit) = self.session.mask_move(&view, cursor, &brush) else {
             return;
         };

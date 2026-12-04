@@ -60,23 +60,23 @@ pub struct Uniforms {
 /// Uniform of the normal passes (see `normals.wgsl`). Written once per frame that needs
 /// normals, since the chunk counts follow the work list.
 impl Uniforms {
-    /// Klay's look for `camera` drawing into `viewport` (x, y, width, height in target
+    /// Klay's look for `view` drawing into `viewport` (x, y, width, height in target
     /// pixels) with material `material` (a clay, or a MatCap from `matcap::FIRST` on): the
     /// default light, no brush ring, symmetry, mask display, preview or document frame.
     /// Hosts adjust the rest (brush, symmetry, Transpose preview).
-    pub fn for_view(camera: &crate::camera::Camera, viewport: [f32; 4], material: usize) -> Self {
-        let eye = camera.eye();
+    pub fn for_view(view: &crate::session::View, viewport: [f32; 4], material: usize) -> Self {
+        let eye = view.eye;
         // Klay's Light palette default, on the front of a sphere facing the camera.
         let place = glam::Vec2::new(0.44, 0.59);
         let toward = (1.0 - place.length_squared()).max(0.0).sqrt();
-        let light = (camera.right() * place.x + camera.up() * place.y - camera.forward() * toward).normalize_or(-camera.forward());
+        let light = (view.right * place.x + view.up * place.y - view.forward * toward).normalize_or(-view.forward);
         let material = match crate::matcap::of_material(material) {
             Some(look) => look.base().extend((material - crate::matcap::FIRST) as f32).to_array(),
             None => [0.0, 0.0, 0.0, -1.0],
         };
         Self {
-            view_proj: camera.view_proj().to_cols_array_2d(),
-            inv_view_proj: camera.view_proj().inverse().to_cols_array_2d(),
+            view_proj: view.view_proj.to_cols_array_2d(),
+            inv_view_proj: view.view_proj.inverse().to_cols_array_2d(),
             cam_pos: [eye.x, eye.y, eye.z, 1.0],
             light_dir: [light.x, light.y, light.z, 1.0],
             brush: [0.0; 4],
@@ -87,7 +87,7 @@ impl Uniforms {
             xf_rotation: [0.0, 1.0, 0.0, 0.0],
             xf_move: [0.0, 0.0, 0.0, 1.0],
             material,
-            cam_up: camera.up().extend(1.0).to_array(),
+            cam_up: view.up.extend(1.0).to_array(),
             back: [24.0 / 255.0, 25.0 / 255.0, 28.0 / 255.0, 0.2],
             back_shape: [0.5, 1.0, 0.0, 0.0],
             border: [12.0 / 255.0, 13.0 / 255.0, 14.0 / 255.0, 1.0],

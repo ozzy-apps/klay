@@ -58,6 +58,7 @@ pub mod mesh;
 pub mod mesh_render;
 pub mod multires;
 pub mod polygroup;
+pub mod polygons;
 pub mod primitive;
 pub mod project;
 pub mod sculpt;

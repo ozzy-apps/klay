@@ -60,7 +60,7 @@ fn main() {
     let (p, i) = Primitive::Sphere.build(192, 1.0);
     let mut session = Session::new(SculptMesh::from_raw(p, i), "Sphere 1".into(), 64_000_000);
     let camera = Camera { yaw: 0.35, pitch: 0.2, aspect: W as f32 / H as f32, ..Camera::new() };
-    let view = View { camera: &camera, size: Vec2::new(W as f32, H as f32), origin: Vec2::ZERO };
+    let view = View::from_camera(&camera, Vec2::new(W as f32, H as f32), Vec2::ZERO);
     let settings = StrokeSettings {
         invert: false,
         symmetry: true.into(),
@@ -85,7 +85,7 @@ fn main() {
     let mut renderer = MeshRenderer::new(device.clone(), queue.clone(), Setup { format: FORMAT, width: W, height: H, msaa, indirect_execution: adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION) });
     assert!(renderer.show_level(session.doc.mesh_mut(), 0), "the level fits on the GPU");
     renderer.upload_dirty(session.doc.mesh_mut(), false);
-    let uniforms = Uniforms::for_view(&camera, [0.0, 0.0, W as f32, H as f32], klay_core::matcap::FIRST + 1);
+    let uniforms = Uniforms::for_view(&view, [0.0, 0.0, W as f32, H as f32], klay_core::matcap::FIRST + 1);
     let mut encoder = device.create_command_encoder(&Default::default());
     let (colour_view, resolve) = match &colour {
         Some(c) => (c, Some(&resolved_view)),
