@@ -1093,6 +1093,13 @@ The user shared four reference images of hand-made / Quad Remesher-quality chara
 - **Klay's App** keeps the drawing, the floor points, `hover`, the status and the GPU (`after_transform`: map the shown level in place when it was clean, else rescale normals) and maps Transpose-selected parked subtools after a gizmo drag (`map_parked_selection`).
 - Tests: 342 core tests (4 new: canvas view vs the orbit camera, line + Move + undo, masked Transpose, gizmo alone vs with the model). Klay: 164 pass, the same 3 egui UI failures as before; the 13 Transpose / gizmo / mask app tests pass. `--selftest-transpose` (GPU) not re-run.
 
+
+## Step 128 — Session, slice 7a: Insert Mesh (2026-12-05)
+
+- **On `Session`:** `InsertDrag` (moved from main.rs) in `insert`; `insert_begin(view, pointer, shape, radius, symmetry) -> Result<Option<Extent>, why>`, `insert_move(view, pointer) -> Option<Extent>`, `insert_end() -> Option<status>`. While the drag places the mesh the stack keeps its generation and the returned extent says what changed; the release masks the rest as one undo step ("Insert Sphere"); undo swaps the part out with a new generation.
+- **`MeshRenderer::show_swapped_part(mesh, keep, generation)`**: writes only the tail when the buffers have room, else uploads level 0 afresh with room for more (was Klay's `App::show_swapped_part`, which now calls it).
+- Tests: 1 new session test; Klay's insert, CurveTube and curve app tests pass (12).
+
 ## Step 125 — Session, slice 4: topology jobs (Remesh, ZRemesher, Decimation, Del levels) (2026-12-04)
 
 - **`klay_core::jobs::Job<T>`:** a job on its own thread with the key it was started on (`Session::job_key`: subtool, edit count, level); `spawn`, `poll(wait)`, `cancel`, `secs`.

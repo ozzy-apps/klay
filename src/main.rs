@@ -554,24 +554,6 @@ struct TransposeTest {
     ok: bool,
 }
 
-/// An Insert Mesh drag (IMM Primitives, see `insert_mesh.rs`): the mesh goes in at the
-/// press, at Draw Size, and is put in again at the drag's size until the release.
-#[derive(Clone, Debug)]
-struct InsertDrag {
-    /// The subtool as it was; everything after it is the inserted mesh.
-    keep: mesh::Extent,
-    at: Vec3,
-    normal: Vec3,
-    press: Vec2,
-    radius: f32,
-    group: u16,
-    /// The model's mean edge length, for the inserted mesh's density.
-    edge: f32,
-    shape: primitive::Primitive,
-    symmetry: symmetry::Symmetry,
-    /// The mask before (for undo).
-    mask: Vec<u8>,
-}
 
 /// The polygon view of the active subtool ZModeler works on, kept while the subtool's
 /// topology is the one it made (`generation`): its polygons, the polygon of each mesh
@@ -772,7 +754,6 @@ struct App {
     hover: Option<Vec3>,
     // A selected parked stand-in is rebuilt once if an oblique preview needs its vertices.
     transpose_floor_points: std::collections::HashMap<u64, Vec<Vec3>>,
-    insert: Option<InsertDrag>,
     zmodel: Option<ZModel>,
     zm_hover: Option<zmodeler::Hover>,
     retopo_reference: Option<retopo::Reference>,
@@ -980,7 +961,6 @@ impl App {
             crease_lines: None,
             hover: None,
             transpose_floor_points: Default::default(),
-            insert: None,
             zmodel: None,
             zm_hover: None,
             retopo_reference: None,
@@ -1072,7 +1052,7 @@ impl App {
             || self.select.is_some()
             || self.curve_draw.is_some()
             || self.curve.as_ref().is_some_and(|c| c.bend.is_some())
-            || self.insert.is_some()
+            || self.session.insert.is_some()
             || self.zm_drag.is_some()
             || self.zs_drag.is_some()
             || self.turntable.is_some()
@@ -8567,84 +8547,40 @@ impl App {
         self.zm_hover = if on { self.zmodel_hover() } else { None };
     }
 
-    /// Insert Mesh press on the model: the mesh goes in there at Draw Size. With
-    /// subdivision levels it says why it cannot.
+    /// Insert Mesh press on the model: the mesh goes in there at Draw Size
+    /// (`Session::insert_begin`). With subdivision levels it says why it cannot.
     fn begin_insert(&mut self) {
-        if self.session.doc.count() > 1 {
-            self.workspace.notify("Insert Mesh adds geometry, which needs a subtool without subdivision levels · Del Lower first, or Append a subtool for it".to_string());
-            return;
+        let size = self.viewport();
+        let view = session::View::from_camera(&self.camera, size, self.canvas_origin());
+        let (shape, radius, symmetry) = (self.workspace.insert_shape, self.session.brush.radius, self.sculpt_symmetry());
+        match self.session.insert_begin(&view, self.cursor, shape, radius, symmetry) {
+            Err(why) => self.workspace.notify(why),
+            Ok(None) => {}
+            Ok(Some(keep)) => {
+                self.hover = None;
+                self.show_swapped_part(keep);
+            }
         }
-        let (o, d) = self.cursor_ray();
-        let Some(hit) = self.mesh().raycast(o, d) else {
-            return;
-        };
-        let normal = if hit.normal.dot(d) > 0.0 { -hit.normal } else { hit.normal };
-        let mesh = self.mesh();
-        self.insert = Some(InsertDrag {
-            keep: mesh.extent(),
-            at: hit.point,
-            normal,
-            press: self.cursor,
-            radius: self.session.brush.radius,
-            group: mesh.max_group().saturating_add(1),
-            edge: insert_mesh::mean_edge(mesh),
-            shape: self.workspace.insert_shape,
-            symmetry: self.sculpt_symmetry(),
-            mask: mesh.mask.clone(),
-        });
-        self.hover = None;
-        self.place_insert();
     }
 
-    /// Put the dragged mesh in again at its current size.
-    fn place_insert(&mut self) {
-        let Some(d) = self.insert.as_ref() else {
-            return;
-        };
-        let segments = insert_mesh::segments_for(d.shape, d.radius, d.edge);
-        let part = insert_mesh::inserted(d.shape, segments, d.at, d.normal, d.radius, d.symmetry, d.group);
-        let keep = d.keep;
-        self.session.doc.swap_part_in_place(keep, Some(&part));
-        self.show_swapped_part(keep);
-    }
 
-    /// The drag sizes the mesh: its radius reaches from the press point to the cursor (in
-    /// the view plane through it). A click keeps Draw Size.
+    /// The drag sizes the mesh (`Session::insert_move`).
     fn insert_move(&mut self) {
-        let to = self.canvas_cursor();
-        let view = self.view();
-        let Some(d) = self.insert.as_ref() else {
-            return;
-        };
-        if (self.cursor - d.press).length() < 4.0 {
-            return;
-        }
-        let radius = (view.unproject_at(to, d.at) - d.at).length().max(d.edge);
-        if (radius / d.radius - 1.0).abs() > 0.01 {
-            self.insert.as_mut().unwrap().radius = radius;
-            self.place_insert();
+        let view = session::View::from_camera(&self.camera, self.viewport(), self.canvas_origin());
+        if let Some(keep) = self.session.insert_move(&view, self.cursor) {
+            self.show_swapped_part(keep);
         }
     }
 
-    /// Release: the inserted mesh stays, the rest of the subtool is masked (ZBrush), as one
-    /// undo step.
+    /// Release: the inserted mesh stays, the rest of the subtool is masked, as one undo step.
     fn end_insert(&mut self) {
-        let Some(d) = self.insert.take() else {
+        let Some(said) = self.session.insert_end() else {
             return;
         };
-        let n = self.mesh().vertex_count();
-        let mut mask = vec![255u8; d.keep.verts];
-        mask.resize(n, 0);
-        crate::mask::replace(self.session.doc.mesh_mut(), mask);
-        self.session.history.push(UndoStep::Steps(vec![
-            UndoStep::Part { keep: d.keep, part: None },
-            UndoStep::Mask { level: 0, data: crate::mask::MaskData::Whole(d.mask) },
-        ]));
-        self.session.history.name_last(&format!("Insert {}", d.shape.short()));
         // A live CurveTube curve lets go: its part is no longer the last.
         self.curve = None;
         self.update_hover();
-        self.status = format!("Inserted {} (radius {:.3}): {} vertices as polygroup {}", d.shape.name(), d.radius, fmt_count(n - d.keep.verts), d.group);
+        self.status = said;
         log::info!("{}", self.status);
     }
 
@@ -8712,24 +8648,10 @@ impl App {
     /// uploaded afresh with room for more (so the next tubes and bends go in place).
     fn show_swapped_part(&mut self, keep: mesh::Extent) {
         self.session.subtools[self.session.active_tool].bounds = self.session.doc.bounds();
-        let Some(gfx) = self.gfx.as_mut() else {
-            return self.update_hover();
-        };
         let generation = self.session.doc.generation;
-        let mesh = self.session.doc.mesh_mut();
-        if gfx.generation == generation && gfx.swap_tail(mesh, keep) {
-            return self.update_hover();
-        }
-        let (n, t, c) = (mesh.vertex_count(), mesh.triangle_count(), mesh.chunks.len());
-        let (pn, pt, pc) = (n - keep.verts, t - keep.tris, c - keep.chunks);
-        let room = render::Room {
-            verts: n + (n / 16).max(4 * pn).max(1 << 16),
-            tris: t + (t / 16).max(4 * pt).max(1 << 17),
-            chunks: c + (c / 16).max(4 * pc).max(64),
-        };
-        gfx.clear_levels();
-        gfx.generation = generation;
-        if !gfx.upload_level_with_room(mesh, 0, room) {
+        if let Some(gfx) = self.gfx.as_mut()
+            && !gfx.show_swapped_part(self.session.doc.mesh_mut(), keep, generation)
+        {
             self.show_active_level();
             return;
         }
@@ -9313,7 +9235,7 @@ impl App {
             self.show_select_rect();
         } else if self.session.transpose.is_some() {
             self.transpose_move();
-        } else if self.insert.is_some() {
+        } else if self.session.insert.is_some() {
             self.insert_move();
         } else if self.zm_drag.is_some() {
             self.zmodel_move();

@@ -17,6 +17,9 @@ use crate::subtool::SubTool;
 use crate::surface_tools::{self, Gesture, Screen};
 use crate::symmetry::{Axis, MirrorPlane, Symmetry};
 use crate::gizmo;
+use crate::insert_mesh;
+use crate::mesh::Extent;
+use crate::primitive::Primitive;
 use crate::transform::{self, ActionLine, Affine, AxisLock, Hit, Part, TransposeMode};
 use glam::{Mat4, Vec2, Vec3};
 use rayon::prelude::*;
@@ -267,6 +270,26 @@ pub enum GizmoPress {
     Placed,
 }
 
+/// An Insert Mesh drag (ZBrush: IMM primitives): a mesh goes in on the surface under the
+/// press and the drag sizes it; the release keeps it and masks the rest.
+#[derive(Clone, Debug)]
+pub struct InsertDrag {
+    /// The subtool as it was; everything after it is the inserted mesh.
+    pub keep: Extent,
+    pub at: Vec3,
+    pub normal: Vec3,
+    /// The press, in pointer pixels.
+    pub press: Vec2,
+    pub radius: f32,
+    pub group: u16,
+    /// The model's mean edge length, for the inserted mesh's density.
+    pub edge: f32,
+    pub shape: Primitive,
+    pub symmetry: Symmetry,
+    /// The mask before (for undo).
+    pub mask: Vec<u8>,
+}
+
 /// What one stroke step did, for the host to draw.
 #[derive(Default, Debug)]
 pub struct StrokeStep {
@@ -337,6 +360,8 @@ pub struct Session {
     pub transpose: Option<TransposeDrag>,
     /// Where Gizmo 3D was put, for the subtool of this id.
     pub gizmo_place: Option<(u64, gizmo::Place)>,
+    /// The Insert Mesh drag in progress.
+    pub insert: Option<InsertDrag>,
 }
 
 impl Session {
@@ -405,6 +430,7 @@ impl Session {
             action_line: None,
             transpose: None,
             gizmo_place: None,
+            insert: None,
             notices: Vec::new(),
         }
     }
@@ -1357,6 +1383,83 @@ impl Session {
     }
 }
 
+/// Insert Mesh. While a drag places the mesh, the stack keeps its generation and only its
+/// tail changes: the host writes it with `MeshRenderer::show_swapped_part` and the extent
+/// these calls return. Undoing the insert swaps the part out and gives the stack a new
+/// generation.
+impl Session {
+    /// A press at pointer point `p`: `shape` goes in on the surface there with `radius`,
+    /// mirrored by `symmetry`. `Ok(None)` off the model; `Err` with levels (it adds
+    /// geometry).
+    pub fn insert_begin(&mut self, view: &View, p: Vec2, shape: Primitive, radius: f32, symmetry: Symmetry) -> Result<Option<Extent>, String> {
+        if self.doc.count() > 1 {
+            return Err("Insert Mesh adds geometry, which needs a subtool without subdivision levels · Del Lower first, or Append a subtool for it".into());
+        }
+        let (o, d) = view.ray(p);
+        let Some(hit) = self.doc.mesh().raycast(o, d) else {
+            return Ok(None);
+        };
+        let normal = if hit.normal.dot(d) > 0.0 { -hit.normal } else { hit.normal };
+        let mesh = self.doc.mesh();
+        self.insert = Some(InsertDrag {
+            keep: mesh.extent(),
+            at: hit.point,
+            normal,
+            press: p,
+            radius,
+            group: mesh.max_group().saturating_add(1),
+            edge: insert_mesh::mean_edge(mesh),
+            shape,
+            symmetry,
+            mask: mesh.mask.clone(),
+        });
+        Ok(self.place_insert())
+    }
+
+    /// The drag sizes the mesh: its radius reaches from the press point to the pointer (in
+    /// the view plane through it). A click keeps the radius it started with. `Some` when
+    /// the mesh was placed again.
+    pub fn insert_move(&mut self, view: &View, p: Vec2) -> Option<Extent> {
+        let d = self.insert.as_ref()?;
+        if (p - d.press).length() < 4.0 {
+            return None;
+        }
+        let radius = (view.canvas().unproject_at(p - view.origin, d.at) - d.at).length().max(d.edge);
+        if (radius / d.radius - 1.0).abs() <= 0.01 {
+            return None;
+        }
+        self.insert.as_mut().unwrap().radius = radius;
+        self.place_insert()
+    }
+
+    /// Put the dragged mesh in again at its current size.
+    fn place_insert(&mut self) -> Option<Extent> {
+        let d = self.insert.as_ref()?;
+        let segments = insert_mesh::segments_for(d.shape, d.radius, d.edge);
+        let part = insert_mesh::inserted(d.shape, segments, d.at, d.normal, d.radius, d.symmetry, d.group);
+        let keep = d.keep;
+        self.doc.swap_part_in_place(keep, Some(&part));
+        self.subtools[self.active_tool].bounds = self.doc.bounds();
+        Some(keep)
+    }
+
+    /// Release: the inserted mesh stays and the rest of the subtool is masked (ZBrush), as
+    /// one undo step. Returns what to tell the user.
+    pub fn insert_end(&mut self) -> Option<String> {
+        let d = self.insert.take()?;
+        let n = self.doc.mesh().vertex_count();
+        let mut mask = vec![255u8; d.keep.verts];
+        mask.resize(n, 0);
+        mask::replace(self.doc.mesh_mut(), mask);
+        self.history.push(UndoStep::Steps(vec![
+            UndoStep::Part { keep: d.keep, part: None },
+            UndoStep::Mask { level: 0, data: MaskData::Whole(d.mask) },
+        ]));
+        self.history.name_last(&format!("Insert {}", d.shape.short()));
+        Some(format!("Inserted {} (radius {:.3}): {} vertices as polygroup {}", d.shape.name(), d.radius, fmt_count(n - d.keep.verts), d.group))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1753,5 +1856,33 @@ mod tests {
         assert!(s.doc.bounds().center().x > x0 + 1e-3);
         assert_eq!(s.gizmo_pivot(false), "Gizmo reset: subtool centre, world axes");
         assert!((s.gizmo_place().centre - s.doc.bounds().center()).length() < 1e-5);
+    }
+
+    #[test]
+    fn insert_mesh_goes_in_on_the_surface_sized_by_the_drag_and_undoes() {
+        let mut s = sphere(24);
+        let camera = camera();
+        let view = View::from_camera(&camera, Vec2::splat(400.0), Vec2::ZERO);
+        let n = s.mesh().vertex_count();
+        let keep = s.insert_begin(&view, Vec2::new(200.0, 207.0), Primitive::Sphere, 0.05, Symmetry::default()).unwrap().expect("on the model");
+        assert_eq!(keep.verts, n);
+        let small = s.mesh().vertex_count();
+        assert!(small > n);
+        assert!(s.insert_move(&view, Vec2::new(200.0, 207.0)).is_none(), "a click keeps the size");
+        assert!(s.insert_move(&view, Vec2::new(260.0, 207.0)).is_some());
+        let r = s.insert.as_ref().unwrap().radius;
+        assert!(r > 0.1, "{r}");
+        let said = s.insert_end().unwrap();
+        assert!(said.starts_with("Inserted"), "{said}");
+        let mesh = s.mesh();
+        assert!(mesh.mask[..n].iter().all(|&m| m == 255) && mesh.mask[n..].iter().all(|&m| m == 0), "the rest is masked");
+        assert_eq!(s.history.names().0.last().map(String::as_str), Some("Insert Sphere"));
+        let generation = s.doc.generation;
+        s.history_step(true).unwrap();
+        assert_eq!(s.mesh().vertex_count(), n);
+        assert_ne!(s.doc.generation, generation, "the host uploads afresh");
+        // Not with levels.
+        s.divide(true, false).unwrap();
+        assert!(s.insert_begin(&view, Vec2::new(200.0, 207.0), Primitive::Cube, 0.05, Symmetry::default()).is_err());
     }
 }

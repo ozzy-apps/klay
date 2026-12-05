@@ -2127,6 +2127,26 @@ impl MeshRenderer {
         self.rewrite_from(mesh, keep.verts, keep.tris, false)
     }
 
+    /// Show the active level of a stack of `generation` after everything after `keep` in
+    /// it changed in place (an inserted mesh or a CurveTube placed again): only that part is
+    /// written while the buffers have room, otherwise level 0 is uploaded afresh with room
+    /// for more, so the next placings go in place. False when even that does not fit.
+    pub fn show_swapped_part(&mut self, mesh: &mut SculptMesh, keep: crate::mesh::Extent, generation: u64) -> bool {
+        if self.generation == generation && self.swap_tail(mesh, keep) {
+            return true;
+        }
+        let (n, t, c) = (mesh.vertex_count(), mesh.triangle_count(), mesh.chunks.len());
+        let (pn, pt, pc) = (n - keep.verts.min(n), t - keep.tris.min(t), c - keep.chunks.min(c));
+        let room = Room {
+            verts: n + (n / 16).max(4 * pn).max(1 << 16),
+            tris: t + (t / 16).max(4 * pt).max(1 << 17),
+            chunks: c + (c / 16).max(4 * pc).max(64),
+        };
+        self.clear_levels();
+        self.generation = generation;
+        self.upload_level_with_room(mesh, 0, room)
+    }
+
     /// Show the active level again after its vertices from `verts` on and its triangles
     /// from `tris` on changed (Sculptris Pro), writing just those into its buffers when they
     /// have room. With `rescale` the normal accumulators are scaled for the new triangle
