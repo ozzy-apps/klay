@@ -75,7 +75,7 @@ pub enum Handle {
 
 /// World size of one screen pixel at the gizmo's centre.
 fn pixel(view: &View, centre: Vec3) -> f32 {
-    view.camera.pixel_size_at(centre, view.size.y)
+    view.pixel_size_at(centre)
 }
 
 /// Screen polyline of the ring about axis `a` (or the view axis), radius `px` pixels.
@@ -84,7 +84,7 @@ pub fn ring(view: &View, g: &Place, axis: Option<usize>, px: f32) -> Vec<Vec2> {
     let r = px * pixel(view, centre);
     let n = match axis {
         Some(a) => g.axis(a),
-        None => -view.camera.forward(),
+        None => -view.forward,
     };
     let u = n.any_orthonormal_vector();
     let v = n.cross(u);
@@ -214,8 +214,8 @@ mod tests {
     use super::*;
     use crate::camera::Camera;
 
-    fn view(camera: &Camera) -> View<'_> {
-        View { camera, size: Vec2::new(1600.0, 1000.0) }
+    fn view(camera: &Camera) -> View {
+        View::new(camera, Vec2::new(1600.0, 1000.0))
     }
 
     #[test]

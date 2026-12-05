@@ -16,7 +16,8 @@ use crate::sculptris;
 use crate::subtool::SubTool;
 use crate::surface_tools::{self, Gesture, Screen};
 use crate::symmetry::{Axis, MirrorPlane, Symmetry};
-use crate::transform::Affine;
+use crate::gizmo;
+use crate::transform::{self, ActionLine, Affine, AxisLock, Hit, Part, TransposeMode};
 use glam::{Mat4, Vec2, Vec3};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -82,6 +83,14 @@ impl View {
         let a = inv.project_point3(ndc);
         let b = inv.project_point3(ndc + Vec3::new(0.0, 2.0 / self.size.y.max(1.0), 0.0));
         a.distance(b)
+    }
+
+    /// The same view for the Transpose and gizmo maths, in canvas pixels (pointer pixels
+    /// minus `origin`).
+    pub fn canvas(&self) -> transform::View {
+        // An orthographic projection leaves w at 1: its last row is (0, 0, 0, 1).
+        let ortho = self.view_proj.row(3).truncate().length_squared() < 1e-12;
+        transform::View { view_proj: self.view_proj, eye: self.eye, forward: self.forward, size: self.size, ortho, near: 1e-4 }
     }
 
     /// The projection gesture tools use: canvas pixels (pointer pixels minus `origin`).
@@ -178,6 +187,86 @@ pub struct HistoryStepped {
     pub gpu_clean: bool,
 }
 
+/// A left drag in Move / Scale / Rotate mode (ZBrush Transpose, see `transform.rs`).
+#[derive(Clone, Copy, Debug)]
+pub enum TransposeDrag {
+    /// Drawing a new action line from the point on the surface under the press.
+    Draw { start: Vec3, lock: AxisLock },
+    /// Moving the line, or one end of it (`ends`: start, end), without touching the model.
+    Line {
+        line: ActionLine,
+        press: Vec2,
+        ends: [bool; 2],
+        lock: AxisLock,
+    },
+    /// Moving, scaling or rotating the active subtool about `anchor` (`squash`: Scale's
+    /// middle circle, along the line). `map` is only shown (the host's vertex shader applies
+    /// it to the shown level, see [`Session::preview_map`]) until the release applies it to
+    /// every level as one undo step.
+    Act {
+        mode: TransposeMode,
+        squash: bool,
+        anchor: Vec3,
+        press: Vec2,
+        line: ActionLine,
+        map: Affine,
+        lock: AxisLock,
+    },
+    /// Dragging a Gizmo 3D handle; `place` is where the gizmo stood at the press. `alone`
+    /// (Alt): the drag moves or turns the gizmo, not the model.
+    Gizmo {
+        handle: gizmo::Handle,
+        place: gizmo::Place,
+        press: Vec2,
+        map: Affine,
+        alone: bool,
+        lock: AxisLock,
+    },
+}
+
+impl TransposeDrag {
+    /// The axis Shift locked the drag to, if any.
+    pub fn lock(&self) -> Option<Axis> {
+        match self {
+            TransposeDrag::Draw { lock, .. } | TransposeDrag::Line { lock, .. } | TransposeDrag::Act { lock, .. } | TransposeDrag::Gizmo { lock, .. } => lock.0,
+        }
+    }
+}
+
+/// A map applied to the active subtool ([`Session::apply_transform`]).
+#[derive(Clone, Copy, Debug)]
+pub struct TransformApplied {
+    /// CPU time, ms.
+    pub ms: f32,
+    /// Every level was mapped whole (nothing masked or hidden): the host maps its GPU copy
+    /// of the shown level by the same map ([`TransformApplied::gpu_clean`]) or fixes up its
+    /// normals' scale. Otherwise the moved chunks are simply dirty.
+    pub whole: bool,
+    /// With `whole`: the shown level had nothing waiting for upload before the map.
+    pub gpu_clean: bool,
+}
+
+/// What the release of a Transpose or gizmo drag did ([`Session::transpose_end`]).
+#[derive(Clone, Debug)]
+pub struct Transposed {
+    pub map: Affine,
+    /// "Moved by 0.120", "Gizmo moved" and so on (the host adds the time).
+    pub what: String,
+    /// The map was applied to the active subtool (`None`: only the gizmo moved).
+    pub applied: Option<TransformApplied>,
+    /// A gizmo handle drag: a host with Transpose-selected parked subtools maps them too.
+    pub gizmo: bool,
+}
+
+/// What a press with Gizmo 3D on did ([`Session::gizmo_begin`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GizmoPress {
+    /// A handle is being dragged.
+    Grabbed,
+    /// Alt + click on the model put the gizmo there, turned to the surface.
+    Placed,
+}
+
 /// What one stroke step did, for the host to draw.
 #[derive(Default, Debug)]
 pub struct StrokeStep {
@@ -240,6 +329,14 @@ pub struct Session {
     pub mask_stroke: Option<MaskStroke>,
     /// Messages for the user (the host shows and drains them: [`Session::take_notices`]).
     pub notices: Vec<String>,
+
+    /// Transpose's action line, kept between drags (the host draws it in Move / Scale /
+    /// Rotate mode).
+    pub action_line: Option<ActionLine>,
+    /// The Transpose or gizmo drag in progress.
+    pub transpose: Option<TransposeDrag>,
+    /// Where Gizmo 3D was put, for the subtool of this id.
+    pub gizmo_place: Option<(u64, gizmo::Place)>,
 }
 
 impl Session {
@@ -305,6 +402,9 @@ impl Session {
             sculptris_detail: 0.0,
             lazy_radius: 0.0,
             mask_stroke: None,
+            action_line: None,
+            transpose: None,
+            gizmo_place: None,
             notices: Vec::new(),
         }
     }
@@ -990,6 +1090,273 @@ impl Session {
     }
 }
 
+/// Transpose (ZBrush: Move, Scale and Rotate with the action line) and Gizmo 3D. The host
+/// hands canvas-pixel positions with its view ([`View::canvas`]) and draws the action line,
+/// the gizmo and [`Session::preview_map`] on the shown level while a drag is on.
+impl Session {
+    /// Start a Transpose drag for a left press at `press` (canvas pixels) in `mode`: on the
+    /// action line's circles or the line itself if the press is there, else a new line when
+    /// the press is on the active subtool. `ppp`: pixels per point, for the circles' size.
+    /// False when the press is on neither (the host navigates).
+    pub fn transpose_begin(&mut self, view: &transform::View, mode: TransposeMode, press: Vec2, ppp: f32) -> bool {
+        if let Some(line) = self.action_line
+            && let Some(hit) = transform::hit_test(view, &line, press, ppp)
+        {
+            let act = |anchor| TransposeDrag::Act {
+                mode,
+                squash: mode == TransposeMode::Scale && hit == Hit::Inner(Part::Middle),
+                anchor,
+                press,
+                line,
+                map: Affine::IDENTITY,
+                lock: Default::default(),
+            };
+            let drag_line = |ends| TransposeDrag::Line { line, press, ends, lock: Default::default() };
+            // ZBrush: the middle circle moves (Scale: squashes or stretches along the line),
+            // the end circle scales or rotates about the start (the start circle about the
+            // end); the rings and the line move the line itself.
+            use TransposeMode::*;
+            let drag = match (mode, hit) {
+                (Move | Scale, Hit::Inner(Part::Middle)) => act(line.mid()),
+                (Scale | Rotate, Hit::Inner(Part::End)) => act(line.start),
+                (Scale | Rotate, Hit::Inner(Part::Start)) => act(line.end),
+                (_, Hit::Inner(Part::Start) | Hit::Ring(Part::Start)) => drag_line([true, false]),
+                (_, Hit::Inner(Part::End) | Hit::Ring(Part::End)) => drag_line([false, true]),
+                _ => drag_line([true, true]),
+            };
+            log::debug!("transpose: {hit:?} in {} mode", mode.name());
+            self.transpose = Some(drag);
+            return true;
+        }
+        let (o, d) = view.ray(press);
+        let Some(hit) = self.doc.mesh().raycast(o, d) else {
+            return false;
+        };
+        self.transpose = Some(TransposeDrag::Draw { start: hit.point, lock: Default::default() });
+        self.action_line = Some(ActionLine { start: hit.point, end: hit.point });
+        true
+    }
+
+    /// A press with Gizmo 3D on (canvas pixels): start dragging the handle under it (with
+    /// `alone`, Alt, the gizmo itself). Alt + click on the model puts the gizmo there,
+    /// turned to the surface. `None` when it is on neither (the host navigates).
+    pub fn gizmo_begin(&mut self, view: &transform::View, press: Vec2, alone: bool) -> Option<GizmoPress> {
+        let place = self.gizmo_place();
+        let Some(handle) = gizmo::hit(view, &place, press) else {
+            if alone {
+                let (o, d) = view.ray(press);
+                if let Some(hit) = self.doc.mesh().raycast(o, d) {
+                    let normal = if hit.normal.dot(d) > 0.0 { -hit.normal } else { hit.normal };
+                    self.gizmo_place = Some((self.subtools[self.active_tool].id, gizmo::Place::on_surface(hit.point, normal)));
+                    return Some(GizmoPress::Placed);
+                }
+            }
+            return None;
+        };
+        self.transpose = Some(TransposeDrag::Gizmo { handle, place, press, map: Affine::IDENTITY, alone, lock: Default::default() });
+        Some(GizmoPress::Grabbed)
+    }
+
+    /// Follow the pointer (canvas pixels) during a Transpose or gizmo drag; `shift` locks
+    /// it to the axis nearest its direction on screen.
+    pub fn transpose_move(&mut self, view: &transform::View, to: Vec2, shift: bool) {
+        let Some(drag) = self.transpose.as_mut() else {
+            return;
+        };
+        let world = Axis::ALL.map(Axis::unit);
+        let constrained = |lock: &mut AxisLock, anchor, delta, axes, preferred| {
+            if shift {
+                Some(lock.constrain(view, anchor, delta, axes, preferred))
+            } else {
+                lock.0 = None;
+                None
+            }
+        };
+        match drag {
+            TransposeDrag::Draw { start, lock } => {
+                let end = constrained(lock, *start, to - view.project(*start), world, None)
+                    .map_or_else(|| view.unproject_at(to, *start), |delta| *start + delta);
+                self.action_line = Some(ActionLine { start: *start, end });
+            }
+            TransposeDrag::Line { line, press, ends, lock } => {
+                let drag = to - *press;
+                self.action_line = Some(match *ends {
+                    [true, true] => {
+                        let anchor = line.mid();
+                        if let Some(delta) = constrained(lock, anchor, drag, world, None) {
+                            line.mapped(&Affine::translation(delta))
+                        } else {
+                            let follow = |end| view.unproject_at(view.project(end) + drag, end);
+                            ActionLine { start: follow(line.start), end: follow(line.end) }
+                        }
+                    }
+                    [start, _] => {
+                        let (anchor, end) = if start { (line.end, line.start) } else { (line.start, line.end) };
+                        let end_px = view.project(end) + drag;
+                        let moved = constrained(lock, anchor, end_px - view.project(anchor), world, None)
+                            .map_or_else(|| view.unproject_at(end_px, end), |delta| anchor + delta);
+                        if start { ActionLine { start: moved, ..*line } } else { ActionLine { end: moved, ..*line } }
+                    }
+                });
+            }
+            TransposeDrag::Gizmo { handle, place, press, map, alone, lock } => {
+                let delta = if *handle == gizmo::Handle::Free {
+                    constrained(lock, place.centre, to - *press, [0, 1, 2].map(|a| place.axis(a)), None)
+                } else {
+                    None
+                };
+                *map = delta.map_or_else(|| gizmo::drag_map(view, place, *handle, *press, to), Affine::translation);
+                if *alone {
+                    // The gizmo alone only moves and turns, about its own centre.
+                    map.scale = 1.0;
+                    map.stretch = 1.0;
+                }
+            }
+            TransposeDrag::Act { mode, squash, anchor, press, line, map, lock } => {
+                *map = match mode {
+                    TransposeMode::Move => constrained(lock, *anchor, to - *press, world, line.aligned_axis())
+                        .map_or_else(|| transform::move_map(view, *anchor, *press, to), Affine::translation),
+                    TransposeMode::Scale if *squash => transform::stretch_map(line, *press, to),
+                    TransposeMode::Scale => transform::scale_map(view, *anchor, *press, to),
+                    TransposeMode::Rotate => transform::rotate_map(view, *anchor, *press, to),
+                };
+                self.action_line = Some(line.mapped(map));
+            }
+        }
+    }
+
+    /// Release of a Transpose or gizmo drag: a move / scale / rotate is applied to every
+    /// level of the active subtool as one undo step. `None` when nothing changed.
+    pub fn transpose_end(&mut self, view: &transform::View) -> Option<Transposed> {
+        match self.transpose.take()? {
+            TransposeDrag::Draw { .. } => {
+                // A click without a drag leaves no line.
+                if let Some(line) = self.action_line
+                    && (view.project(line.end) - view.project(line.start)).length() < 2.0
+                {
+                    self.action_line = None;
+                }
+                None
+            }
+            TransposeDrag::Line { .. } => None,
+            TransposeDrag::Gizmo { handle, place, map, alone, .. } => {
+                if map.is_identity() {
+                    return None;
+                }
+                let id = self.subtools[self.active_tool].id;
+                if alone {
+                    self.gizmo_place = Some((id, place.mapped(&map)));
+                    return Some(Transposed { map, what: "Gizmo moved".into(), applied: None, gizmo: false });
+                }
+                // The gizmo stays on the model: carried along and turned with it.
+                if self.gizmo_place.is_some() || map.rotation != glam::Quat::IDENTITY {
+                    self.gizmo_place = Some((id, place.mapped(&map)));
+                }
+                let applied = self.apply_transform(map);
+                self.history.name_last("Gizmo");
+                let axis = |a: usize| ["X", "Y", "Z"][a.min(2)];
+                let what = match handle {
+                    gizmo::Handle::Move(a) => format!("Gizmo: moved along {}", axis(a)),
+                    gizmo::Handle::Stretch(a) => format!("Gizmo: stretched along {} to {:.3}", axis(a), map.stretch),
+                    gizmo::Handle::Rotate(a) => format!("Gizmo: turned {:.1}° about {}", map.rotation.to_axis_angle().1.to_degrees(), axis(a)),
+                    gizmo::Handle::RotateView => format!("Gizmo: turned {:.1}° about the view", map.rotation.to_axis_angle().1.to_degrees()),
+                    gizmo::Handle::Free => format!("Gizmo: moved by {:.3}", map.translate.length()),
+                    gizmo::Handle::Scale => format!("Gizmo: scaled by {:.3}", map.scale),
+                };
+                Some(Transposed { map, what, applied: Some(applied), gizmo: true })
+            }
+            TransposeDrag::Act { mode, line, map, .. } => {
+                if map.is_identity() {
+                    return None;
+                }
+                let applied = self.apply_transform(map);
+                self.history.name_last(&format!("Transpose {}", mode.name()));
+                self.action_line = Some(line.mapped(&map));
+                let what = match mode {
+                    TransposeMode::Move => format!("Moved by {:.3}", map.translate.length()),
+                    TransposeMode::Scale if map.stretch != 1.0 => format!("Squashed along the line to {:.3}", map.stretch),
+                    TransposeMode::Scale => format!("Scaled by {:.3}", map.scale),
+                    TransposeMode::Rotate => format!("Rotated by {:.1}°", map.rotation.to_axis_angle().1.to_degrees()),
+                };
+                Some(Transposed { map, what, applied: Some(applied), gizmo: false })
+            }
+        }
+    }
+
+    /// Map every level of the active subtool by `map` as one undo step. Masked vertices stay
+    /// and partly masked ones move part of the way (ZBrush), and so do the vertices of
+    /// hidden polygons: Transpose moves what is shown.
+    pub fn apply_transform(&mut self, map: Affine) -> TransformApplied {
+        let t = Instant::now();
+        let mesh = self.doc.mesh();
+        let hidden = !mesh.shown.is_empty();
+        if hidden || mesh.mask.iter().any(|&m| m > 0) {
+            let level = self.doc.active();
+            let mask: Vec<u8> = if hidden {
+                (0..mesh.vertex_count())
+                    .into_par_iter()
+                    .map(|v| if mesh.shown[v] == 0 { 255 } else { mesh.mask.get(v).copied().unwrap_or(0) })
+                    .collect()
+            } else {
+                mesh.mask.clone()
+            };
+            self.doc.transform_masked(&map, level, &mask);
+            self.history.push(UndoStep::MaskedTransform { map: map.inverse(), level, mask });
+            self.subtools[self.active_tool].bounds = self.doc.bounds();
+            return TransformApplied { ms: t.elapsed().as_secs_f32() * 1000.0, whole: false, gpu_clean: false };
+        }
+        let gpu_clean = self.gpu_clean();
+        self.doc.transform(&map);
+        let tool = &mut self.subtools[self.active_tool];
+        tool.bounds = self.doc.bounds();
+        // Guides ride along with the whole subtool.
+        for g in &mut tool.guides {
+            g.apply_affine(&map);
+        }
+        // History entries hold what undoes them: the inverse map.
+        self.history.push(UndoStep::Transform(map.inverse()));
+        TransformApplied { ms: t.elapsed().as_secs_f32() * 1000.0, whole: true, gpu_clean }
+    }
+
+    /// The map the host's vertex shader applies to the shown level: the Transpose or gizmo
+    /// drag's while one is in progress (identity otherwise).
+    pub fn preview_map(&self) -> Affine {
+        match self.transpose {
+            Some(TransposeDrag::Act { map, .. }) | Some(TransposeDrag::Gizmo { map, alone: false, .. }) => map,
+            _ => Affine::IDENTITY,
+        }
+    }
+
+    /// Where Gizmo 3D stands: where it was put for the active subtool, else its centre.
+    pub fn gizmo_place(&self) -> gizmo::Place {
+        match self.gizmo_place {
+            Some((id, place)) if id == self.subtools[self.active_tool].id => place,
+            _ => {
+                let b = self.doc.bounds();
+                gizmo::Place::at((b.min + b.max) * 0.5)
+            }
+        }
+    }
+
+    /// Gizmo 3D's buttons: to the centre of what is unmasked and shown (keeping its turn),
+    /// or back to the subtool's centre, world-aligned. Returns what to tell the user.
+    pub fn gizmo_pivot(&mut self, to_unmasked: bool) -> &'static str {
+        if !to_unmasked {
+            self.gizmo_place = None;
+            return "Gizmo reset: subtool centre, world axes";
+        }
+        let mesh = self.doc.mesh();
+        let free = |v: usize| mesh.mask.get(v).is_none_or(|&m| m < 128) && mesh.shown.get(v).is_none_or(|&s| s != 0);
+        let (sum, n) = (0..mesh.vertex_count()).filter(|&v| free(v)).fold((Vec3::ZERO, 0usize), |(s, n), v| (s + mesh.positions[v], n + 1));
+        if n == 0 {
+            return "Everything is masked";
+        }
+        let place = gizmo::Place { centre: sum / n as f32, rotation: self.gizmo_place().rotation };
+        self.gizmo_place = Some((self.subtools[self.active_tool].id, place));
+        "Gizmo at the unmasked centre"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1302,5 +1669,89 @@ mod tests {
         s.history_step(true).unwrap();
         assert!(s.mesh().colors.iter().all(|c| c[3] == 0));
     }
-}
 
+    #[test]
+    fn the_canvas_view_matches_the_orbit_cameras() {
+        let camera = camera();
+        let view = View::from_camera(&camera, Vec2::new(400.0, 300.0), Vec2::new(30.0, 20.0));
+        let (a, b) = (view.canvas(), transform::View::new(&camera, Vec2::new(400.0, 300.0)));
+        for p in [Vec3::ZERO, Vec3::new(0.3, -0.2, 0.5)] {
+            assert!((a.project(p) - b.project(p)).length() < 1e-3);
+            assert!((a.pixel_size_at(p) / b.pixel_size_at(p) - 1.0).abs() < 1e-3);
+        }
+        assert_eq!(a.ortho, camera.ortho);
+    }
+
+    #[test]
+    fn transpose_draws_a_line_then_moves_the_subtool_as_one_undo_step() {
+        let mut s = sphere(24);
+        let camera = camera();
+        let view = View::from_camera(&camera, Vec2::splat(400.0), Vec2::ZERO).canvas();
+        let before = s.mesh().positions.clone();
+        // Draw the action line across the front of the sphere.
+        assert!(s.transpose_begin(&view, TransposeMode::Move, Vec2::new(200.0, 207.0), 1.0));
+        s.transpose_move(&view, Vec2::new(260.0, 207.0), false);
+        assert!(s.transpose_end(&view).is_none() && s.action_line.is_some() && !s.history.can_undo());
+        // Its middle circle moves the subtool.
+        let mid = view.project(s.action_line.unwrap().mid());
+        assert!(s.transpose_begin(&view, TransposeMode::Move, mid, 1.0));
+        s.transpose_move(&view, mid + Vec2::new(40.0, 0.0), false);
+        let preview = s.preview_map();
+        assert!(preview.translate.x > 0.0 && s.mesh().positions == before, "only shown while dragging");
+        let done = s.transpose_end(&view).expect("moved");
+        assert!(done.applied.is_some_and(|a| a.whole) && done.what.starts_with("Moved"));
+        assert!(s.preview_map().is_identity());
+        let moved = s.mesh().positions[0] - before[0];
+        assert!((moved - preview.translate).length() < 1e-5, "{moved}");
+        assert_eq!(s.history.names().0.last().map(String::as_str), Some("Transpose Move"));
+        let stepped = s.history_step(true).expect("undo");
+        assert!(stepped.map.is_some());
+        assert!(s.mesh().positions.iter().zip(&before).all(|(a, b)| a.distance(*b) < 1e-5));
+    }
+
+    #[test]
+    fn transpose_keeps_masked_vertices_where_they_are() {
+        let mut s = sphere(24);
+        let n = s.mesh().vertex_count();
+        let mask: Vec<u8> = s.mesh().positions.iter().map(|p| if p.x < 0.0 { 255 } else { 0 }).collect();
+        s.doc.mesh_mut().mask = mask.clone();
+        let before = s.mesh().positions.clone();
+        let applied = s.apply_transform(Affine::translation(Vec3::Y));
+        assert!(!applied.whole);
+        for v in 0..n {
+            let d = s.mesh().positions[v] - before[v];
+            if mask[v] == 255 {
+                assert!(d.length() < 1e-6);
+            } else {
+                assert!((d - Vec3::Y).length() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn the_gizmo_turns_the_subtool_and_alt_moves_only_the_gizmo() {
+        let mut s = sphere(24);
+        let camera = camera();
+        let view = View::from_camera(&camera, Vec2::splat(400.0), Vec2::ZERO).canvas();
+        let place = s.gizmo_place();
+        let c = view.project(place.centre);
+        // The free circle with Alt: the gizmo alone.
+        let free = c + Vec2::new(gizmo::FREE_RING, 0.0);
+        assert_eq!(s.gizmo_begin(&view, free, true), Some(GizmoPress::Grabbed));
+        s.transpose_move(&view, free + Vec2::new(30.0, 0.0), false);
+        assert!(s.preview_map().is_identity(), "the model stays");
+        let done = s.transpose_end(&view).unwrap();
+        assert!(done.applied.is_none() && !s.history.can_undo());
+        assert!(s.gizmo_place().centre.x > place.centre.x);
+        // Without Alt the free circle moves the subtool too.
+        let c = view.project(s.gizmo_place().centre);
+        let free = c + Vec2::new(gizmo::FREE_RING, 0.0);
+        let x0 = s.doc.bounds().center().x;
+        assert_eq!(s.gizmo_begin(&view, free, false), Some(GizmoPress::Grabbed));
+        s.transpose_move(&view, free + Vec2::new(30.0, 0.0), false);
+        assert!(s.transpose_end(&view).unwrap().gizmo);
+        assert!(s.doc.bounds().center().x > x0 + 1e-3);
+        assert_eq!(s.gizmo_pivot(false), "Gizmo reset: subtool centre, world axes");
+        assert!((s.gizmo_place().centre - s.doc.bounds().center()).length() < 1e-5);
+    }
+}

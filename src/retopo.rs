@@ -21,7 +21,7 @@ pub(super) struct Reference {
 }
 
 impl Reference {
-    fn under_pixel(&self, view: &View<'_>, pixel: Vec2) -> Option<(Vec3, Vec3)> {
+    fn under_pixel(&self, view: &View, pixel: Vec2) -> Option<(Vec3, Vec3)> {
         if !pixel.is_finite() {
             return None;
         }
@@ -31,7 +31,7 @@ impl Reference {
             .map(|hit| (origin + dir * hit.t, hit.normal))
     }
 
-    fn snap(&self, view: &View<'_>, point: Vec3) -> Option<Vec3> {
+    fn snap(&self, view: &View, point: Vec3) -> Option<Vec3> {
         self.under_pixel(view, view.project(point)).map(|(p, _)| p)
     }
 }

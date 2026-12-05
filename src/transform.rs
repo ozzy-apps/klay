@@ -228,32 +228,81 @@ impl Partial {
     }
 }
 
+/// Transpose's three actions (ZBrush: Move W, Scale E, Rotate R).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransposeMode {
+    Move,
+    Scale,
+    Rotate,
+}
+
+impl TransposeMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Move => "Move",
+            Self::Scale => "Scale",
+            Self::Rotate => "Rotate",
+        }
+    }
+}
+
 /// Scale factors a single Scale drag can reach.
 pub const MIN_SCALE: f32 = 0.01;
 pub const MAX_SCALE: f32 = 100.0;
 
 /// The camera as the canvas shows it: pixel coordinates with the origin at the canvas's
-/// top-left corner.
-pub struct View<'a> {
-    pub camera: &'a Camera,
+/// top-left corner. Plain matrices and directions, so any host's camera can drive the
+/// Transpose maths ([`View::new`] for Klay's orbit camera, `session::View::canvas` for
+/// a host's own).
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    pub view_proj: Mat4,
+    pub eye: Vec3,
+    pub forward: Vec3,
     pub size: Vec2,
+    /// Orthographic: the pixel size does not change with depth.
+    pub ortho: bool,
+    /// Least depth along `forward` the perspective maths uses.
+    pub near: f32,
 }
 
-impl View<'_> {
+impl View {
+    pub fn new(camera: &Camera, size: Vec2) -> Self {
+        View { view_proj: camera.view_proj(), eye: camera.eye(), forward: camera.forward(), size, ortho: camera.ortho, near: camera.near }
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        self.forward
+    }
+
     pub fn project(&self, p: Vec3) -> Vec2 {
-        let clip = self.camera.view_proj() * p.extend(1.0);
+        let clip = self.view_proj * p.extend(1.0);
         let ndc = clip.truncate() / clip.w;
         Vec2::new((ndc.x + 1.0) * 0.5 * self.size.x, (1.0 - ndc.y) * 0.5 * self.size.y)
     }
 
     pub fn ray(&self, px: Vec2) -> (Vec3, Vec3) {
-        self.camera.ray(px.x, px.y, self.size.x, self.size.y)
+        let ndc_x = (px.x / self.size.x.max(1.0)) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (px.y / self.size.y.max(1.0)) * 2.0;
+        let inv = self.view_proj.inverse();
+        let near = inv.project_point3(Vec3::new(ndc_x, ndc_y, 0.0));
+        let far = inv.project_point3(Vec3::new(ndc_x, ndc_y, 1.0));
+        (near, (far - near).normalize())
+    }
+
+    /// World size of one canvas pixel at `point`.
+    pub fn pixel_size_at(&self, point: Vec3) -> f32 {
+        let ndc = self.view_proj.project_point3(point);
+        let inv = self.view_proj.inverse();
+        let a = inv.project_point3(ndc);
+        let b = inv.project_point3(ndc + Vec3::new(0.0, 2.0 / self.size.y.max(1.0), 0.0));
+        a.distance(b)
     }
 
     /// The point under pixel `px` on the plane through `through` that faces the camera.
     pub fn unproject_at(&self, px: Vec2, through: Vec3) -> Vec3 {
         let (o, d) = self.ray(px);
-        let f = self.camera.forward();
+        let f = self.forward;
         let denom = d.dot(f);
         if denom.abs() < 1e-6 {
             return through;
@@ -311,7 +360,7 @@ impl AxisLock {
     pub fn constrain(
         &mut self, view: &View, anchor: Vec3, delta: Vec2, axes: [Vec3; 3], preferred: Option<Axis>,
     ) -> Vec3 {
-        let px = view.camera.pixel_size_at(anchor, view.size.y);
+        let px = view.pixel_size_at(anchor);
         let screen = view.project(anchor);
         let projected = |axis: Axis| view.project(anchor + axes[axis as usize] * px) - screen;
         if self.0.is_none() && delta.length_squared() >= 9.0 {
@@ -331,11 +380,11 @@ impl AxisLock {
         let axis = axes[axis as usize];
         let ratio = delta.dot(direction) / direction.length_squared();
         // In perspective the pixel scale changes as the endpoint moves in depth.
-        let correction = if view.camera.ortho {
+        let correction = if view.ortho {
             1.0
         } else {
-            let forward = view.camera.forward();
-            let depth = (anchor - view.camera.eye()).dot(forward).max(view.camera.near);
+            let forward = view.forward;
+            let depth = (anchor - view.eye).dot(forward).max(view.near);
             let denom = depth + (1.0 - ratio) * px * axis.dot(forward);
             depth / denom.max(depth * 0.1)
         };
@@ -546,7 +595,7 @@ mod tests {
     fn move_follows_the_cursor_on_the_anchor_plane() {
         for ortho in [false, true] {
             let cam = camera(ortho);
-            let view = View { camera: &cam, size: Vec2::new(1600.0, 1000.0) };
+            let view = View::new(&cam, Vec2::new(1600.0, 1000.0));
             let anchor = Vec3::new(0.2, 0.1, -0.3);
             let from = view.project(anchor);
             let to = from + Vec2::new(140.0, -60.0);
@@ -563,7 +612,7 @@ mod tests {
     fn scale_is_the_ratio_of_distances_to_the_pivot() {
         for ortho in [false, true] {
             let cam = camera(ortho);
-            let view = View { camera: &cam, size: Vec2::new(1600.0, 1000.0) };
+            let view = View::new(&cam, Vec2::new(1600.0, 1000.0));
             let pivot = Vec3::new(0.0, 0.2, 0.1);
             let c = view.project(pivot);
             let m = scale_map(&view, pivot, c + Vec2::new(50.0, 0.0), c + Vec2::new(0.0, 125.0));
@@ -579,7 +628,7 @@ mod tests {
     #[test]
     fn rotate_turns_the_press_point_towards_the_cursor() {
         let cam = camera(true);
-        let view = View { camera: &cam, size: Vec2::new(1600.0, 1000.0) };
+        let view = View::new(&cam, Vec2::new(1600.0, 1000.0));
         let pivot = Vec3::new(0.1, 0.0, 0.2);
         let c = view.project(pivot);
         let from = c + Vec2::new(120.0, 0.0);
@@ -598,7 +647,7 @@ mod tests {
         }
         // In perspective the direction still follows the cursor.
         let cam = camera(false);
-        let view = View { camera: &cam, size: Vec2::new(1600.0, 1000.0) };
+        let view = View::new(&cam, Vec2::new(1600.0, 1000.0));
         let c = view.project(pivot);
         let from = c + Vec2::new(120.0, 0.0);
         let end = view.unproject_at(from, pivot);
@@ -610,7 +659,7 @@ mod tests {
     #[test]
     fn line_hit_test_finds_circles_rings_and_the_line() {
         let cam = camera(false);
-        let view = View { camera: &cam, size: Vec2::new(1600.0, 1000.0) };
+        let view = View::new(&cam, Vec2::new(1600.0, 1000.0));
         let start = view.unproject_at(Vec2::new(600.0, 500.0), Vec3::ZERO);
         let line = ActionLine {
             start,

@@ -1085,6 +1085,14 @@ The user shared four reference images of hand-made / Quad Remesher-quality chara
 - **Klay's App** calls them and keeps `workspace.layer_selected` and the GPU side.
 - **Tests:** 3 new `session::tests` (a recorded layer scaled by intensity, undone, baked; layers wait for the top level and Fill paints and undoes; a paint stroke colours without moving). `cargo test -p klay-core`: 338 passed. `cargo test --bin klay`: 164 passed, the same 3 pre-existing failures. `--selftest-paint` passes.
 
+
+## Step 127 — Session, slice 6: Transpose and Gizmo 3D (2026-12-05)
+
+- **`transform::View` is plain matrices** (`view_proj`, `eye`, `forward`, `size`, `ortho`, `near`) instead of borrowing Klay's `Camera`, so any host's camera drives the Transpose and gizmo maths. `View::new(&camera, size)` builds it from Klay's camera; `session::View::canvas()` from a host's view (canvas pixels, ortho read off the matrix). `pixel_size_at` now comes from the matrix.
+- **On `Session`:** `action_line`, `transpose: Option<TransposeDrag>` (moved from main.rs; `mode` is now `transform::TransposeMode`), `gizmo_place`; `transpose_begin(view, mode, press, ppp)`, `gizmo_begin(view, press, alone) -> Option<GizmoPress>`, `transpose_move(view, to, shift)`, `transpose_end(view) -> Option<Transposed { map, what, applied, gizmo }>`, `apply_transform(map) -> TransformApplied { ms, whole, gpu_clean }` (masked and hidden vertices stay; guides ride along), `preview_map()`, `gizmo_place()`, `gizmo_pivot(to_unmasked)`. Releases name their undo step ("Transpose Move", "Gizmo") and say what they did in words ("Gizmo: moved along Y").
+- **Klay's App** keeps the drawing, the floor points, `hover`, the status and the GPU (`after_transform`: map the shown level in place when it was clean, else rescale normals) and maps Transpose-selected parked subtools after a gizmo drag (`map_parked_selection`).
+- Tests: 342 core tests (4 new: canvas view vs the orbit camera, line + Move + undo, masked Transpose, gizmo alone vs with the model). Klay: 164 pass, the same 3 egui UI failures as before; the 13 Transpose / gizmo / mask app tests pass. `--selftest-transpose` (GPU) not re-run.
+
 ## Step 125 — Session, slice 4: topology jobs (Remesh, ZRemesher, Decimation, Del levels) (2026-12-04)
 
 - **`klay_core::jobs::Job<T>`:** a job on its own thread with the key it was started on (`Session::job_key`: subtool, edit count, level); `spawn`, `poll(wait)`, `cancel`, `secs`.
