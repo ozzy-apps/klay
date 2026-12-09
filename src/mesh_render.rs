@@ -493,9 +493,11 @@ pub struct MeshRenderer {
     /// picture's bind group under its key once uploaded.
     reference_pipeline: wgpu::RenderPipeline,
     reference_bgl: wgpu::BindGroupLayout,
-    reference_params: wgpu::Buffer,
     reference_sampler: wgpu::Sampler,
-    reference: Option<(u64, wgpu::BindGroup)>,
+    /// The reference planes, in the interface's order: picture key, its uniform (corners,
+    /// opacity) and bind group; and which of them are drawn this frame, back to front.
+    references: Vec<(u64, wgpu::Buffer, wgpu::BindGroup)>,
+    reference_order: Vec<usize>,
     group_bgl: wgpu::BindGroupLayout,
     background_pipeline: wgpu::RenderPipeline,
     pick_pipeline: wgpu::RenderPipeline,
@@ -752,12 +754,6 @@ impl MeshRenderer {
             multisample,
             multiview_mask: None,
             cache: None,
-        });
-        let reference_params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("reference params"),
-            size: std::mem::size_of::<RefParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
         let reference_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("reference sampler"),
@@ -1340,9 +1336,9 @@ impl MeshRenderer {
             matcap_generation,
             reference_pipeline,
             reference_bgl,
-            reference_params,
             reference_sampler,
-            reference: None,
+            references: Vec::new(),
+            reference_order: Vec::new(),
             background_pipeline,
             pick_pipeline,
             pick_target: None,
@@ -1508,45 +1504,60 @@ impl MeshRenderer {
         self.bind_group = self.shared.bind_group(&self.device, &self.uniform_buf, &self.bool_atlas.view);
     }
 
-    /// Document › Reference: the plane to draw this frame (`None` for none): its picture
-    /// (uploaded when its key changes), world corners and opacity.
-    pub fn set_reference(&mut self, reference: Option<(&crate::spotlight::Picture, [glam::Vec3; 4], f32)>) {
-        let Some((picture, corners, opacity)) = reference else {
-            self.reference = None;
-            return;
-        };
-        if self.reference.as_ref().is_none_or(|(key, _)| *key != picture.key) {
-            let size = wgpu::Extent3d { width: picture.width.max(1), height: picture.height.max(1), depth_or_array_layers: 1 };
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("reference picture"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                bytemuck::cast_slice(&picture.rgba),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(picture.width.max(1) * 4), rows_per_image: Some(picture.height.max(1)) },
-                size,
-            );
-            let view = texture.create_view(&Default::default());
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("reference bg"),
-                layout: &self.reference_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 1, resource: self.reference_params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.reference_sampler) },
-                ],
-            });
-            self.reference = Some((picture.key, bind_group));
+    /// Document › Reference: every plane, in a steady order (so a picture is uploaded only
+    /// when the one in its place changes): its picture, world corners, opacity, and its
+    /// distance from the camera, or `None` when it is not drawn this frame. The drawn
+    /// ones go farthest first.
+    pub fn set_references(&mut self, planes: &[(&crate::spotlight::Picture, [glam::Vec3; 4], f32, Option<f32>)]) {
+        self.references.truncate(planes.len());
+        for (i, &(picture, corners, opacity, _)) in planes.iter().enumerate() {
+            if self.references.get(i).is_none_or(|(key, _, _)| *key != picture.key) {
+                let size = wgpu::Extent3d { width: picture.width.max(1), height: picture.height.max(1), depth_or_array_layers: 1 };
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("reference picture"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    bytemuck::cast_slice(&picture.rgba),
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(picture.width.max(1) * 4), rows_per_image: Some(picture.height.max(1)) },
+                    size,
+                );
+                let params = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("reference params"),
+                    size: std::mem::size_of::<RefParams>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let view = texture.create_view(&Default::default());
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("reference bg"),
+                    layout: &self.reference_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 1, resource: params.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
+                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.reference_sampler) },
+                    ],
+                });
+                let entry = (picture.key, params, bind_group);
+                if i < self.references.len() {
+                    self.references[i] = entry;
+                } else {
+                    self.references.push(entry);
+                }
+            }
+            let params = RefParams { corners: corners.map(|c| c.extend(1.0).to_array()), opacity: [opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0] };
+            self.queue.write_buffer(&self.references[i].1, 0, bytemuck::bytes_of(&params));
         }
-        let params = RefParams { corners: corners.map(|c| c.extend(1.0).to_array()), opacity: [opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0] };
-        self.queue.write_buffer(&self.reference_params, 0, bytemuck::bytes_of(&params));
+        let mut order: Vec<(usize, f32)> = planes.iter().enumerate().filter_map(|(i, p)| Some((i, p.3?))).collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1));
+        self.reference_order = order.into_iter().map(|(i, _)| i).collect();
     }
 
     pub fn clear_boolean(&mut self) {
@@ -2898,8 +2909,8 @@ impl MeshRenderer {
                 pass.set_index_buffer(s.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..s.index_count, 0, 0..1);
             }
-            // The reference plane: blended after the opaque surfaces, under Transp.
-            if let Some((_, bg)) = &self.reference {
+            // The reference planes: blended after the opaque surfaces, under Transp.
+            for (_, _, bg) in self.reference_order.iter().filter_map(|&i| self.references.get(i)) {
                 pass.set_pipeline(&self.reference_pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_bind_group(1, bg, &[]);

@@ -694,6 +694,8 @@ struct App {
     /// (Save asks for a file until it is).
     file_dialog: Option<file_dialog::Pending>,
     last_dir: Option<std::path::PathBuf>,
+    /// Document › Reference › Front / Side / Back: the view the picture being picked goes to.
+    reference_target: Option<reference::View>,
     project_has_file: bool,
     /// QuickSave: when the last input came, when the model was last QuickSaved, and the
     /// (subtool id, edit count) it was saved at, so an unchanged model is not saved again.
@@ -846,6 +848,8 @@ struct App {
     /// `--camera-distance K`: the camera distance times K once the model is framed
     /// (`--frames`, `--snapshot`).
     camera_distance: Option<f32>,
+    /// `--camera-yaw RADIANS`: turn the start-up view round the model (snapshots).
+    camera_yaw: Option<f32>,
     /// Frames left in `--frames` mode (plain frame timing at the active level) and the
     /// accumulated frame time.
     measure: Option<(u32, f32)>,
@@ -927,6 +931,7 @@ impl App {
             print_check_on_start: false,
             file_dialog: None,
             last_dir: None,
+            reference_target: None,
             project_has_file: false,
             last_input: Instant::now(),
             last_quicksave: Instant::now(),
@@ -1018,6 +1023,7 @@ impl App {
             measure: None,
             render_triangles: false,
             camera_distance: None,
+            camera_yaw: None,
             quit: false,
             build_ms,
             last_frame: Instant::now(),
@@ -1894,34 +1900,68 @@ impl App {
         self.workspace.notify(self.status.clone());
     }
 
-    /// Document › Reference › Load Image: put the picture at `path` on a plane behind the
-    /// model, in Front view (or where the last one was, if its view was locked).
-    fn load_reference(&mut self, path: &Path) {
-        match spotlight::Picture::load(path) {
-            Ok(picture) => {
-                let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                self.status = format!("Reference: {name}, {}×{}", picture.width, picture.height);
-                let bounds = self.model_bounds();
-                let mut r = reference::Reference::new(std::sync::Arc::new(picture), name, &bounds, &self.camera);
-                if let Some(old) = self.workspace.reference.take().filter(|o| o.locked) {
-                    r.view = old.view;
-                    r.pose = old.pose;
-                    r.size = old.size;
-                    r.opacity = old.opacity;
-                    r.locked = true;
+    /// Document › Reference › Load Images: put each picture in `paths` on a plane behind
+    /// the model: in `target`'s view when one picture goes there, else in the view its
+    /// file name says, else in the first of Front, Side, Back and Top that has none. A
+    /// picture takes the place of the one already in its view (keeping that plane where
+    /// it is, if it was locked); Free planes add up.
+    fn load_references(&mut self, paths: &[std::path::PathBuf], target: Option<reference::View>) {
+        let bounds = self.model_bounds();
+        let mut claimed = Vec::new();
+        let mut loaded = Vec::new();
+        for path in paths {
+            let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            let picture = match spotlight::Picture::load(path) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.status = format!("Reference: {e}");
+                    self.workspace.notify(self.status.clone());
+                    continue;
                 }
-                self.workspace.reference = Some(r);
+            };
+            let taken: Vec<_> = self.workspace.references.iter().map(|r| r.view).collect();
+            let view = target.filter(|_| paths.len() == 1).unwrap_or_else(|| reference::view_for(&name, &taken, &claimed));
+            claimed.push(view);
+            let mut r = reference::Reference::new(std::sync::Arc::new(picture), name.clone(), &bounds, &self.camera);
+            r.place(view, &bounds, &self.camera);
+            let old = (view != reference::View::Free).then(|| self.workspace.references.iter().position(|o| o.view == view)).flatten();
+            match old {
+                Some(k) => {
+                    let o = &self.workspace.references[k];
+                    if o.locked {
+                        r.pose = o.pose;
+                        r.size = o.size;
+                        r.locked = true;
+                    }
+                    r.opacity = o.opacity;
+                    self.workspace.references[k] = r;
+                }
+                None => {
+                    // Kept in the order of the views, Free ones last.
+                    let rank = |v: reference::View| reference::View::ALL.iter().position(|&a| a == v);
+                    let at = self.workspace.references.iter().position(|o| rank(o.view) > rank(view)).unwrap_or(self.workspace.references.len());
+                    self.workspace.references.insert(at, r);
+                }
             }
-            Err(e) => self.status = format!("Reference: {e}"),
+            loaded.push(format!("{} {name}", view.label()));
         }
-        self.workspace.notify(self.status.clone());
+        if !loaded.is_empty() {
+            self.status = format!("Reference: {}", loaded.join(" · "));
+            self.workspace.notify(self.status.clone());
+        }
     }
 
-    /// Document › Reference › Front / Side / Top / Free: place the plane again behind the
-    /// model (as the camera sees it, for Free).
-    fn place_reference(&mut self, view: reference::View) {
+    /// One picture, as Load Images picks it (tests, and the older single-picture path).
+    #[cfg(test)]
+    fn load_reference(&mut self, path: &Path) {
+        self.load_references(&[path.to_path_buf()], None);
+    }
+
+    /// Document › Reference › Front / Side / Back / Top / Free of plane `k`: place it again
+    /// behind the model (as the camera sees it, for Free).
+    fn place_reference(&mut self, k: usize, view: reference::View) {
         let bounds = self.model_bounds();
-        if let Some(r) = self.workspace.reference.as_mut() {
+        if let Some(r) = self.workspace.references.get_mut(k) {
             r.place(view, &bounds, &self.camera);
         }
     }
@@ -1955,7 +1995,7 @@ impl App {
 
     /// The reference image and the Spotlight, for the project file.
     fn pictures(&self) -> project::Pictures {
-        let reference = self.workspace.reference.as_ref().map(|r| project::SavedReference {
+        let references = self.workspace.references.iter().map(|r| project::SavedReference {
             name: r.name.clone(),
             view: r.view,
             opacity: r.opacity,
@@ -1964,7 +2004,7 @@ impl App {
             shown: r.shown,
             pose: r.pose,
             image: r.picture.encoded(),
-        });
+        }).collect();
         let spotlight = self.workspace.spotlight.as_ref().map(|s| project::SavedSpotlight {
             name: s.name.clone(),
             place: s.place,
@@ -1973,15 +2013,19 @@ impl App {
             paint_through: s.paint_through,
             image: s.picture.encoded(),
         });
-        project::Pictures { reference, spotlight }
+        project::Pictures { references, spotlight }
     }
 
     /// Put a project's pictures in place of the current ones (none when it has none).
     fn take_pictures(&mut self, pictures: project::Pictures) {
-        self.workspace.reference = pictures.reference.and_then(|r| {
-            let picture = spotlight::Picture::decode(r.image.to_vec()).ok()?;
-            Some(reference::Reference { picture: std::sync::Arc::new(picture), name: r.name, view: r.view, opacity: r.opacity, size: r.size, locked: r.locked, shown: r.shown, pose: r.pose })
-        });
+        self.workspace.references = pictures
+            .references
+            .into_iter()
+            .filter_map(|r| {
+                let picture = spotlight::Picture::decode(r.image.to_vec()).ok()?;
+                Some(reference::Reference { picture: std::sync::Arc::new(picture), name: r.name, view: r.view, opacity: r.opacity, size: r.size, locked: r.locked, shown: r.shown, pose: r.pose })
+            })
+            .collect();
         self.workspace.spotlight = pictures.spotlight.and_then(|s| {
             let picture = spotlight::Picture::decode(s.image.to_vec()).ok()?;
             Some(spotlight::Spotlight { picture: std::sync::Arc::new(picture), name: s.name, place: s.place, shown: s.shown, edit: s.edit, paint_through: s.paint_through })
@@ -3826,7 +3870,10 @@ impl App {
             }
             Ask::OpenSpotlight => self.load_spotlight(first),
             Ask::OpenMatCap => self.load_matcap(first, true),
-            Ask::OpenReference => self.load_reference(first),
+            Ask::OpenReference => {
+                let target = self.reference_target.take();
+                self.load_references(&paths, target);
+            }
             Ask::LightboxFolder => self.workspace.set_lightbox_folder(first.clone()),
             Ask::BatchMapFolder => self.start_batch_maps(first),
             Ask::ExportTurntable => {
@@ -9794,11 +9841,12 @@ impl App {
         if let Some(k) = actions.matcap_remove {
             self.remove_matcap(k);
         }
-        if actions.reference_load {
+        if let Some(target) = actions.reference_load {
+            self.reference_target = target;
             self.ask_file(file_dialog::Ask::OpenReference);
         }
-        if let Some(view) = actions.reference_view {
-            self.place_reference(view);
+        if let Some((k, view)) = actions.reference_view {
+            self.place_reference(k, view);
         }
         if actions.bpr {
             self.bpr_now();
@@ -10528,7 +10576,14 @@ impl App {
         if self.selftest_cull.is_none() && self.selftest_splat.is_none() {
             gfx.splatting = self.workspace.layout.dense_points && !self.render_triangles;
         }
-        gfx.set_reference(self.workspace.reference.as_ref().filter(|r| r.shown).map(|r| (&*r.picture, r.corners(), r.opacity)));
+        let eye = self.camera.eye();
+        let planes: Vec<_> = self
+            .workspace
+            .references
+            .iter()
+            .map(|r| (&*r.picture, r.corners(), r.opacity, (r.shown && r.faces(&self.camera)).then(|| r.pose.center.distance(eye))))
+            .collect();
+        gfx.set_references(&planes);
         let t = Instant::now();
         gfx.upload_dirty(self.session.doc.mesh_mut(), self.workspace.polyframe);
         self.upload_ms = t.elapsed().as_secs_f32() * 1000.0;
@@ -10637,6 +10692,9 @@ impl ApplicationHandler for App {
         }
         if let Some(k) = self.camera_distance {
             self.camera.distance *= k;
+        }
+        if let Some(yaw) = self.camera_yaw.take() {
+            self.camera.yaw = yaw;
         }
         if std::mem::take(&mut self.print_check_on_start) {
             // With `--repair`, check what the repair made.
@@ -11340,6 +11398,7 @@ fn main() {
     }
     app.render_triangles = flag("--render").is_some_and(|r| r == "triangles");
     app.camera_distance = flag("--camera-distance").and_then(|s| s.parse().ok());
+    app.camera_yaw = flag("--camera-yaw").and_then(|s| s.parse().ok());
     // `--customize`: start in Customize shelves mode (for snapshots of it).
     app.workspace.customize = args.iter().any(|a| a == "--customize");
     // `--fake-update X`: show the update prompt for a release X (snapshots, no network).
@@ -11491,15 +11550,18 @@ fn main() {
     if let Some(path) = flag("--matcap") {
         app.load_matcap(Path::new(path), false);
     }
-    // `--reference IMAGE [--reference-view front|side|top|free]`: a reference image plane.
-    if let Some(path) = flag("--reference") {
-        app.load_reference(Path::new(path));
-        if let Some(view) = flag("--reference-view") {
-            match reference::View::ALL.iter().find(|v| v.label().eq_ignore_ascii_case(view)) {
-                Some(&v) => app.place_reference(v),
-                None => eprintln!("--reference-view: one of front, side, top, free"),
+    // `--reference IMAGE [--reference IMAGE ...] [--reference-view front|side|back|top|free]`:
+    // reference image planes, in the views their names say (or the one given, for one image).
+    let refs: Vec<std::path::PathBuf> = args.windows(2).filter(|w| w[0] == "--reference").map(|w| std::path::PathBuf::from(&w[1])).collect();
+    if !refs.is_empty() {
+        let view = flag("--reference-view").and_then(|view| {
+            let v = reference::View::ALL.iter().copied().find(|v| v.label().eq_ignore_ascii_case(view));
+            if v.is_none() {
+                eprintln!("--reference-view: one of front, side, back, top, free");
             }
-        }
+            v
+        });
+        app.load_references(&refs, view);
     }
     app.turntable_on_start = flag("--turntable").cloned();
     if let Some(n) = flag("--turntable-frames").and_then(|v| v.parse().ok()) {
@@ -12197,26 +12259,37 @@ mod subtool_tests {
         app.load_reference(&dir.join("sheet.png"));
         let bounds = app.model_bounds();
         {
-            let r = app.workspace.reference.as_ref().expect("loaded");
+            let r = app.workspace.references.first().expect("loaded");
             assert_eq!((r.name.as_str(), r.view, r.shown, r.locked), ("sheet.png", View::Front, true, false));
             assert!(r.pose.center.z < bounds.min.z, "behind the model: {:?}", r.pose);
             assert_eq!(r.aspect(), 0.5);
             let c = r.corners();
             assert!((c[1] - c[0]).length() - r.size < 1e-5 && c[0].x < c[1].x && c[0].y > c[3].y);
         }
-        app.place_reference(View::Side);
+        app.place_reference(0, View::Side);
         {
-            let r = app.workspace.reference.as_mut().unwrap();
+            let r = &mut app.workspace.references[0];
             assert!(r.view == View::Side && r.pose.center.x < bounds.min.x);
             r.opacity = 0.3;
             r.size = 2.5;
             r.locked = true;
         }
-        // Locked: the view stays, and a new picture takes the plane's place.
-        app.place_reference(View::Top);
-        app.load_reference(&dir.join("sheet.png"));
-        let saved_pose = app.workspace.reference.as_ref().unwrap().pose;
-        assert_eq!(app.workspace.reference.as_ref().unwrap().view, View::Side);
+        // Locked: the view stays, and a new picture for its view takes the plane's place.
+        app.place_reference(0, View::Top);
+        app.load_references(&[dir.join("sheet.png")], Some(View::Side));
+        assert_eq!(app.workspace.references.len(), 1);
+        let saved_pose = app.workspace.references[0].pose;
+        assert_eq!(app.workspace.references[0].view, View::Side);
+        assert_eq!(app.workspace.references[0].opacity, 0.3);
+        // Front and back pictures load at once, by their names, beside the side one.
+        img.save(dir.join("head_front.png")).unwrap();
+        img.save(dir.join("head back.png")).unwrap();
+        app.load_references(&[dir.join("head back.png"), dir.join("head_front.png")], None);
+        let views: Vec<_> = app.workspace.references.iter().map(|r| r.view).collect();
+        assert_eq!(views, [View::Front, View::Side, View::Back]);
+        let back = &app.workspace.references[2];
+        assert!(back.pose.center.z > bounds.max.z && back.name == "head back.png");
+        assert!(app.status.contains("Back head back.png"), "{}", app.status);
         app.load_spotlight(&dir.join("sheet.png"));
         app.workspace.spotlight.as_mut().unwrap().place.angle = 0.25;
         let path = dir.join("ref.klay");
@@ -12227,7 +12300,8 @@ mod subtool_tests {
         let mut b = App::new(48, false, usize::MAX);
         b.open_project(&path.to_string_lossy());
         assert!(b.status.starts_with("Opened"), "{}", b.status);
-        let r = b.workspace.reference.as_ref().expect("the reference came back");
+        assert_eq!(b.workspace.references.iter().map(|r| r.view).collect::<Vec<_>>(), [View::Front, View::Side, View::Back]);
+        let r = &b.workspace.references[1];
         assert_eq!((r.name.as_str(), r.view, r.opacity, r.size, r.locked, r.shown), ("sheet.png", View::Side, 0.3, 2.5, true, true));
         assert_eq!(r.pose, saved_pose);
         assert_eq!((r.picture.width, r.picture.height, r.picture.rgba[0], r.picture.rgba[15]), (16, 8, [255, 0, 0, 255], [0, 0, 255, 255]));
@@ -12240,7 +12314,7 @@ mod subtool_tests {
         std::fs::write(dir.join("old.klay"), old).unwrap();
         b.open_project(&dir.join("old.klay").to_string_lossy());
         assert!(b.status.starts_with("Opened"), "{}", b.status);
-        assert!(b.workspace.reference.is_none() && b.workspace.spotlight.is_none());
+        assert!(b.workspace.references.is_empty() && b.workspace.spotlight.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

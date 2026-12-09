@@ -27,6 +27,8 @@
 //!                the picture's file bytes (u64 count + bytes); then the Spotlight: u8 0,
 //!                or 1 · name · centre x y, scale, angle, opacity f32 each · shown, edit,
 //!                paint-through u8 each · the picture's file bytes
+//! (version 14 on) the reference images as u32 count, then each as above from its name to
+//!                its picture's file bytes, in place of the one u8-flagged reference
 //! end marker "KLAYEND\0"
 //! ```
 //!
@@ -46,12 +48,14 @@ use std::path::Path;
 
 pub const MAGIC: &[u8; 8] = b"KLAYPRJ\0";
 pub const END: &[u8; 8] = b"KLAYEND\0";
+/// 14: several reference images (Front, Side, Back...).
 /// 13: subdivision rules, OBJ polygons and seams, layer paint and masks, folders and selection sets.
 /// 12: the reference image and the Spotlight with their pictures; 11: quads (which triangles pair); 10: Dynamic Subdivision and ZSpheres; 9: frozen subdivision levels; 8: creases; 7: UVs; 6: boolean operation; 5: layers and
 /// Morph Target; 4: vertex paint; 3: polygroups and hidden triangles; 2: mask. Every older version still opens.
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
-/// Document › Reference as a project stores it (version 12): the plane and its picture.
+/// A Document › Reference image as a project stores it (version 12; several from 14): the
+/// plane and its picture.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedReference {
     pub name: String,
@@ -79,7 +83,8 @@ pub struct SavedSpotlight {
 /// The pictures a project carries besides its subtools (version 12).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pictures {
-    pub reference: Option<SavedReference>,
+    /// The reference images (versions 12 and 13 keep the first only).
+    pub references: Vec<SavedReference>,
     pub spotlight: Option<SavedSpotlight>,
 }
 
@@ -331,23 +336,33 @@ fn write_full<W: Write>(w: W, tools: &[(&str, bool, &Packed)], extras: &[Extras]
         }
     }
     if version >= 12 {
-        match &pictures.reference {
-            Some(r) => {
-                out.u8(1)?;
-                out.slice(r.name.as_bytes())?;
-                out.u8(r.view.code())?;
-                out.u32(r.opacity.to_bits())?;
-                out.u32(r.size.to_bits())?;
-                out.u8(r.locked as u8)?;
-                out.u8(r.shown as u8)?;
-                for v in [r.pose.center, r.pose.right, r.pose.up] {
-                    for x in v.to_array() {
-                        out.u32(x.to_bits())?;
-                    }
+        let write_reference = |out: &mut Out<_>, r: &SavedReference| -> io::Result<()> {
+            out.slice(r.name.as_bytes())?;
+            out.u8(r.view.code())?;
+            out.u32(r.opacity.to_bits())?;
+            out.u32(r.size.to_bits())?;
+            out.u8(r.locked as u8)?;
+            out.u8(r.shown as u8)?;
+            for v in [r.pose.center, r.pose.right, r.pose.up] {
+                for x in v.to_array() {
+                    out.u32(x.to_bits())?;
                 }
-                out.slice(&r.image)?;
             }
-            None => out.u8(0)?,
+            out.slice(&r.image)
+        };
+        if version >= 14 {
+            out.u32(pictures.references.len() as u32)?;
+            for r in &pictures.references {
+                write_reference(&mut out, r)?;
+            }
+        } else {
+            match pictures.references.first() {
+                Some(r) => {
+                    out.u8(1)?;
+                    write_reference(&mut out, r)?;
+                }
+                None => out.u8(0)?,
+            }
         }
         match &pictures.spotlight {
             Some(sp) => {
@@ -507,23 +522,27 @@ pub fn read_from<R: Read>(r: R, len: u64) -> Result<Project, Fail> {
             String::from_utf8(name).map_err(|_| "a picture's name is not valid text".into())
         };
         let image = |input: &mut In<R>| -> Result<std::sync::Arc<Vec<u8>>, Fail> { Ok(std::sync::Arc::new(input.vec()?)) };
-        if input.u8()? != 0 {
-            let name = text(&mut input)?;
+        let reference = |input: &mut In<R>| -> Result<SavedReference, Fail> {
+            let name = text(input)?;
             let view = crate::reference::View::from_code(input.u8()?);
-            let opacity = f32_of(&mut input)?.clamp(0.0, 1.0);
-            let size = f32_of(&mut input)?.clamp(0.01, 1e6);
+            let opacity = f32_of(input)?.clamp(0.0, 1.0);
+            let size = f32_of(input)?.clamp(0.01, 1e6);
             let locked = input.u8()? != 0;
             let shown = input.u8()? != 0;
             let mut v = [glam::Vec3::ZERO; 3];
             for k in 0..3 {
-                v[k] = glam::Vec3::new(f32_of(&mut input)?, f32_of(&mut input)?, f32_of(&mut input)?);
+                v[k] = glam::Vec3::new(f32_of(input)?, f32_of(input)?, f32_of(input)?);
             }
             let (right, up) = (v[1].normalize_or(glam::Vec3::X), v[2].normalize_or(glam::Vec3::Y));
             if right.dot(up).abs() > 1e-3 {
                 return Err("the reference plane's axes are not perpendicular".into());
             }
             let pose = crate::reference::Pose { center: v[0], right, up };
-            pictures.reference = Some(SavedReference { name, view, opacity, size, locked, shown, pose, image: image(&mut input)? });
+            Ok(SavedReference { name, view, opacity, size, locked, shown, pose, image: image(input)? })
+        };
+        let count = if version >= 14 { input.u32()? } else { input.u8()?.min(1) as u32 };
+        for _ in 0..count {
+            pictures.references.push(reference(&mut input)?);
         }
         if input.u8()? != 0 {
             let name = text(&mut input)?;
@@ -773,17 +792,28 @@ mod tests {
             image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 200, 30, 255])).write_to(&mut out, image::ImageFormat::Png).unwrap();
             std::sync::Arc::new(out.into_inner())
         };
+        let side = SavedReference {
+            name: "sheet.png".into(),
+            view: View::Side,
+            opacity: 0.35,
+            size: 4.5,
+            locked: true,
+            shown: true,
+            pose: Pose { center: Vec3::new(-1.2, 0.1, 0.0), right: -Vec3::Z, up: Vec3::Y },
+            image: png.clone(),
+        };
+        let back = SavedReference {
+            name: "back.png".into(),
+            view: View::Back,
+            opacity: 0.6,
+            size: 3.0,
+            locked: false,
+            shown: false,
+            pose: Pose { center: Vec3::new(0.0, 0.0, 1.1), right: -Vec3::X, up: Vec3::Y },
+            image: png.clone(),
+        };
         let pictures = Pictures {
-            reference: Some(SavedReference {
-                name: "sheet.png".into(),
-                view: View::Side,
-                opacity: 0.35,
-                size: 4.5,
-                locked: true,
-                shown: true,
-                pose: Pose { center: Vec3::new(-1.2, 0.1, 0.0), right: -Vec3::Z, up: Vec3::Y },
-                image: png.clone(),
-            }),
+            references: vec![side.clone(), back],
             spotlight: Some(SavedSpotlight {
                 name: "photo.jpg".into(),
                 place: crate::spotlight::Placement { center: glam::Vec2::new(0.3, 0.7), scale: 0.8, angle: 0.4, opacity: 0.9 },
@@ -797,7 +827,7 @@ mod tests {
         let project = read_from(&bytes[..], bytes.len() as u64).expect("reads back");
         assert_eq!(project.pictures, pictures);
         // The pictures decode again.
-        let pic = crate::spotlight::Picture::decode(project.pictures.reference.unwrap().image.to_vec()).unwrap();
+        let pic = crate::spotlight::Picture::decode(project.pictures.references[0].image.to_vec()).unwrap();
         assert_eq!((pic.width, pic.height, pic.rgba[0]), (3, 2, [10, 200, 30, 255]));
         // Without pictures, the project says so.
         let plain = write_to(Vec::new(), &[("A", true, &p)], 0).unwrap();
@@ -807,10 +837,15 @@ mod tests {
         let project = read_from(&v11[..], v11.len() as u64).expect("version 11 opens");
         assert_eq!(project.pictures, Pictures::default());
         assert!(project.tools[0].packed.clone().try_unpack().is_ok());
+        // Version 13 keeps the first reference only.
+        let v13 = write_full(Vec::new(), &[("Old", true, &p)], &[], 0, 13, &pictures).unwrap();
+        let project = read_from(&v13[..], v13.len() as u64).expect("version 13 opens");
+        assert_eq!(project.pictures.references, vec![side]);
+        assert!(project.pictures.spotlight.is_some());
         // A plane whose axes are not perpendicular, or a picture longer than the file, is
         // refused.
         let mut bad = pictures.clone();
-        bad.reference.as_mut().unwrap().pose.up = Vec3::new(0.0, 0.7, 0.7);
+        bad.references[1].pose.up = Vec3::new(0.7, 0.7, 0.0);
         let bytes = write_pictures(Vec::new(), &[("A", true, &p)], &[], 0, &bad).unwrap();
         assert!(read_from(&bytes[..], bytes.len() as u64).is_err());
         let mut cut = write_pictures(Vec::new(), &[("A", true, &p)], &[], 0, &pictures).unwrap();

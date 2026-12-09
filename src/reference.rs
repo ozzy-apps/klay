@@ -1,9 +1,11 @@
-//! Reference image (ZBrush: Image Plane): a picture on a plane in the scene, to model
-//! against. The plane sits behind the model as seen from the front, the side or the top
-//! ([`View`]), or free: behind the model as seen from the camera when Free is chosen, and
-//! fixed in the world from then on, so the camera turns round it. The renderer draws it
-//! blended at its opacity (`render.rs`, `vs_reference`); the project saves it with its
-//! picture ([`crate::project::SavedReference`]).
+//! Reference images (ZBrush: Image Plane): pictures on planes in the scene, to model
+//! against. Each plane sits behind the model as seen from the front, the side, the back or
+//! the top ([`View`]), or free: behind the model as seen from the camera when Free is
+//! chosen, and fixed in the world from then on, so the camera turns round it. Several load
+//! at once, one per view ([`View::guess`] reads the view from the file name). The renderer
+//! draws each one blended at its opacity, only from the side it faces (`render.rs`,
+//! `vs_reference`); the project saves them with their pictures
+//! ([`crate::project::SavedReference`]).
 
 use crate::camera::Camera;
 use crate::mesh::Aabb;
@@ -18,6 +20,8 @@ pub enum View {
     Front,
     /// To the model's left, facing +X (seen from the right side).
     Side,
+    /// In front of the model, facing -Z (seen from behind).
+    Back,
     /// Under the model, facing +Y (seen from above; the picture's top points away).
     Top,
     /// Behind the model as the camera saw it when Free was chosen.
@@ -25,24 +29,68 @@ pub enum View {
 }
 
 impl View {
-    pub const ALL: [View; 4] = [View::Front, View::Side, View::Top, View::Free];
+    pub const ALL: [View; 5] = [View::Front, View::Side, View::Back, View::Top, View::Free];
+    /// The views a picture without a view in its name fills, in order.
+    pub const SLOTS: [View; 4] = [View::Front, View::Side, View::Back, View::Top];
 
     pub fn label(self) -> &'static str {
         match self {
             View::Front => "Front",
             View::Side => "Side",
+            View::Back => "Back",
             View::Top => "Top",
             View::Free => "Free",
         }
     }
 
-    /// Its code in a project file.
+    /// Its code in a project file (Back came last, so the older codes stay).
     pub fn code(self) -> u8 {
-        View::ALL.iter().position(|&v| v == self).unwrap() as u8
+        match self {
+            View::Front => 0,
+            View::Side => 1,
+            View::Top => 2,
+            View::Free => 3,
+            View::Back => 4,
+        }
     }
 
     pub fn from_code(code: u8) -> Self {
-        View::ALL.get(code as usize).copied().unwrap_or(View::Front)
+        match code {
+            1 => View::Side,
+            2 => View::Top,
+            3 => View::Free,
+            4 => View::Back,
+            _ => View::Front,
+        }
+    }
+
+    /// The view a file name asks for, as a word in it: `head_front.png`, `Back View.jpg`,
+    /// `ref-side.png` (also left, right, profile; rear; top, plan).
+    pub fn guess(name: &str) -> Option<Self> {
+        let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+        // Words split at anything but letters, and at a lower-to-upper change (`HeadFront`).
+        let mut words: Vec<String> = Vec::new();
+        let mut word = String::new();
+        let mut last_lower = false;
+        for ch in stem.chars() {
+            if (!ch.is_alphabetic() || (ch.is_uppercase() && last_lower)) && !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            if ch.is_alphabetic() {
+                word.extend(ch.to_lowercase());
+            }
+            last_lower = ch.is_lowercase();
+        }
+        if !word.is_empty() {
+            words.push(word);
+        }
+        words.iter().rev().find_map(|w| match w.as_str() {
+            "front" | "frontal" => Some(View::Front),
+            "side" | "left" | "right" | "profile" | "lateral" => Some(View::Side),
+            "back" | "rear" => Some(View::Back),
+            "top" | "plan" => Some(View::Top),
+            _ => None,
+        })
     }
 }
 
@@ -57,7 +105,6 @@ pub struct Pose {
 
 impl Pose {
     /// The way the picture faces.
-    #[cfg(test)]
     pub fn normal(&self) -> Vec3 {
         self.right.cross(self.up)
     }
@@ -74,6 +121,7 @@ impl Pose {
         let (right, up) = match view {
             View::Front => (Vec3::X, Vec3::Y),
             View::Side => (-Vec3::Z, Vec3::Y),
+            View::Back => (-Vec3::X, Vec3::Y),
             View::Top => (Vec3::X, -Vec3::Z),
             View::Free => {
                 let r = camera.right();
@@ -134,6 +182,27 @@ impl Reference {
     pub fn corners(&self) -> [Vec3; 4] {
         self.pose.corners(self.size, self.aspect())
     }
+
+    /// Whether `camera` sees the picture's face (a plane is drawn only from the side it
+    /// faces, so the Back picture does not cover the model seen from the front).
+    pub fn faces(&self, camera: &Camera) -> bool {
+        let n = self.pose.normal();
+        if camera.ortho {
+            n.dot(camera.forward()) < 0.0
+        } else {
+            n.dot(camera.eye() - self.pose.center) > 0.0
+        }
+    }
+}
+
+/// Where a picture called `name` goes among the planes there are (`taken`): the view its
+/// name says, else the first of Front, Side, Back and Top nobody has, else the first not
+/// `claimed` by the pictures loaded with it, else Free.
+pub fn view_for(name: &str, taken: &[View], claimed: &[View]) -> View {
+    View::guess(name)
+        .or_else(|| View::SLOTS.into_iter().find(|v| !taken.contains(v) && !claimed.contains(v)))
+        .or_else(|| View::SLOTS.into_iter().find(|v| !claimed.contains(v)))
+        .unwrap_or(View::Free)
 }
 
 #[cfg(test)]
@@ -201,5 +270,54 @@ mod tests {
         assert_eq!(r.view, View::Top);
         assert_eq!(View::from_code(View::Free.code()), View::Free);
         assert_eq!(View::from_code(200), View::Front);
+        for v in View::ALL {
+            assert_eq!(View::from_code(v.code()), v);
+        }
+        // The codes projects saved before Back keep their meaning.
+        assert_eq!([View::Front, View::Side, View::Top, View::Free].map(View::code), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn the_back_plane_sits_in_front_of_the_model_and_shows_only_from_behind() {
+        let mut cam = Camera::new();
+        let b = bounds();
+        let back = Pose::place(View::Back, &b, &cam);
+        assert_eq!(back.normal(), -Vec3::Z);
+        assert!(back.center.z > b.max.z, "{back:?}");
+        let pic = Arc::new(Picture { width: 2, height: 2, rgba: vec![[0; 4]; 4], key: 2, encoded: Default::default() });
+        let mut front = Reference::new(pic.clone(), "f.png".into(), &b, &cam);
+        let mut rear = Reference::new(pic, "b.png".into(), &b, &cam);
+        rear.place(View::Back, &b, &cam);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let seen_from_front = true;
+        assert_eq!(front.faces(&cam), seen_from_front);
+        assert_eq!(rear.faces(&cam), !seen_from_front);
+        cam.yaw = std::f32::consts::PI;
+        assert_eq!(front.faces(&cam), !seen_from_front);
+        assert_eq!(rear.faces(&cam), seen_from_front);
+        cam.ortho = true;
+        assert_eq!(rear.faces(&cam), seen_from_front);
+        front.place(View::Side, &b, &cam);
+        assert!(front.pose.center.x < b.min.x);
+    }
+
+    #[test]
+    fn a_file_name_says_its_view_and_the_rest_fill_front_side_back() {
+        assert_eq!(View::guess("head_front.png"), Some(View::Front));
+        assert_eq!(View::guess("Back View.JPG"), Some(View::Back));
+        assert_eq!(View::guess("ref-left.png"), Some(View::Side));
+        assert_eq!(View::guess("CarSide.png"), Some(View::Side));
+        assert_eq!(View::guess("top.bmp"), Some(View::Top));
+        assert_eq!(View::guess("background.png"), None);
+        assert_eq!(View::guess("laptop.png"), None);
+        assert_eq!(View::guess("sheet.png"), None);
+        assert_eq!(view_for("a.png", &[], &[]), View::Front);
+        assert_eq!(view_for("b.png", &[], &[View::Front]), View::Side);
+        assert_eq!(view_for("c.png", &[View::Side], &[View::Front]), View::Back);
+        assert_eq!(view_for("d_back.png", &[], &[]), View::Back);
+        // Every slot taken: the first one this load has not filled is replaced.
+        assert_eq!(view_for("e.png", &View::SLOTS, &[View::Front]), View::Side);
+        assert_eq!(view_for("f.png", &View::SLOTS, &View::SLOTS), View::Free);
     }
 }

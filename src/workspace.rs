@@ -987,9 +987,11 @@ pub struct Actions {
     /// Material › Load MatCap; Remove MatCap (the loaded MatCap's index among the loaded ones).
     pub matcap_load: bool,
     pub matcap_remove: Option<usize>,
-    /// Document › Reference › Load Image; Front / Side / Top / Free places the plane again.
-    pub reference_load: bool,
-    pub reference_view: Option<crate::reference::View>,
+    /// Document › Reference › Load Images (`Some(None)`: the views from the file names) or
+    /// Front / Side / Back (`Some(Some(view))`: one picture into that view); a plane's
+    /// Front / Side / Back / Top / Free places plane `k` again.
+    pub reference_load: Option<Option<crate::reference::View>>,
+    pub reference_view: Option<(usize, crate::reference::View)>,
     /// Geometry › FiberMesh › Accept.
     pub fiber_accept: bool,
     /// Geometry › Dynamics › Run Simulation.
@@ -1251,8 +1253,9 @@ pub struct Workspace {
     /// Spotlight: the picture over the canvas, and its texture once uploaded.
     pub spotlight: Option<crate::spotlight::Spotlight>,
     spotlight_texture: Option<(u64, egui::TextureHandle)>,
-    /// Document › Reference: the picture on a plane in the scene (the renderer draws it).
-    pub reference: Option<crate::reference::Reference>,
+    /// Document › Reference: the pictures on planes in the scene, in the order of their
+    /// views (the renderer draws them).
+    pub references: Vec<crate::reference::Reference>,
     /// The config root (`$XDG_CONFIG_HOME`): loaded MatCaps are copied under `klay/` in it.
     pub config_root: PathBuf,
     /// Document › Render settings, turntable frames, and the last render as a picture (a
@@ -1567,7 +1570,7 @@ impl Workspace {
             bpr_texture: None,
             spotlight: None,
             spotlight_texture: None,
-            reference: None,
+            references: Vec::new(),
             config_root: root.clone(),
             bpr: crate::bpr::Settings::default(),
             turntable_frames: 120,
@@ -3531,39 +3534,60 @@ impl Workspace {
                 });
                 self.sec(ui, h, id, "reference", "Reference", None, false, true, &mut |ws, ui| {
                     let r = ui
-                        .add_sized([ui.available_width(), 20.0], egui::Button::new("Load Image"))
-                        .on_hover_text("Put a picture on a plane in the scene, behind the model, to model against; the view turns round it (ZBrush: Image Plane)");
+                        .add_sized([ui.available_width(), 20.0], egui::Button::new("Load Images"))
+                        .on_hover_text("Put pictures on planes in the scene, behind the model, to model against; the view turns round them (ZBrush: Image Plane). Pick several at once: a name with front, side (left, right), back or top in it goes to that view, the rest fill Front, Side and Back in turn");
                     if r.shelf(ui, "cmd:reference").clicked() {
-                        a.reference_load = true;
+                        a.reference_load = Some(None);
                     }
-                    let mut remove = false;
-                    if let Some(re) = ws.reference.as_mut() {
-                        ui.add(egui::Label::new(RichText::new(&re.name).size(12.0).color(FG2())).truncate());
-                        let views = crate::reference::View::ALL;
-                        let labels: Vec<&str> = views.iter().map(|v| v.label()).collect();
-                        ui.add_enabled_ui(!re.locked, |ui| {
-                            if let Some(i) = seg(ui, &labels, views.iter().position(|&v| v == re.view).unwrap_or(0), false) {
-                                a.reference_view = Some(views[i]);
+                    ui.horizontal(|ui| {
+                        use crate::reference::View;
+                        let slots = [View::Front, View::Side, View::Back];
+                        let w = (ui.available_width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+                        for v in slots {
+                            let has = ws.references.iter().any(|r| r.view == v);
+                            let text = RichText::new(v.label()).size(12.0).color(if has { FG() } else { FG2() });
+                            if ui
+                                .add_sized([w, CONTROL_H], egui::Button::new(text).truncate())
+                                .on_hover_text(format!("Load one picture as the {} reference, in place of the one there", v.label().to_lowercase()))
+                                .clicked()
+                            {
+                                a.reference_load = Some(Some(v));
                             }
+                        }
+                    });
+                    let mut remove = None;
+                    let views = crate::reference::View::ALL;
+                    let labels: Vec<&str> = views.iter().map(|v| v.label()).collect();
+                    for (k, re) in ws.references.iter_mut().enumerate() {
+                        ui.push_id(("reference", k), |ui| {
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut re.shown, "").on_hover_text("Draw the plane");
+                                let x = ui.add(egui::Button::new(RichText::new("×").size(13.0)).frame(false)).on_hover_text("Take the picture away");
+                                if x.clicked() {
+                                    remove = Some(k);
+                                }
+                                ui.add(egui::Label::new(RichText::new(&re.name).size(12.0).color(FG2())).truncate()).on_hover_text(&re.name);
+                            });
+                            ui.add_enabled_ui(!re.locked, |ui| {
+                                if let Some(i) = seg(ui, &labels, views.iter().position(|&v| v == re.view).unwrap_or(0), false) {
+                                    a.reference_view = Some((k, views[i]));
+                                }
+                            });
+                            zslider(ui, "Opacity", &mut re.opacity, 0.05..=1.0, false, false, 2);
+                            ui.add_enabled_ui(!re.locked, |ui| {
+                                zslider(ui, "Size", &mut re.size, 0.1..=100.0, true, false, 2);
+                            });
+                            ui.checkbox(&mut re.locked, "Lock").on_hover_text("Keep the plane where it is: the view and Size stay as they are, and a new picture for its view takes its place");
                         });
-                        note(ui, "Front, Side and Top put the plane behind the model that way; Free puts it behind the model as you see it now, and it stays there");
-                        zslider(ui, "Opacity", &mut re.opacity, 0.05..=1.0, false, false, 2);
-                        ui.add_enabled_ui(!re.locked, |ui| {
-                            zslider(ui, "Size", &mut re.size, 0.1..=100.0, true, false, 2);
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut re.shown, "Show").on_hover_text("Draw the plane");
-                            ui.checkbox(&mut re.locked, "Lock").on_hover_text("Keep the plane where it is: the view and Size stay as they are, and a new picture takes its place");
-                        });
-                        remove = ui
-                            .add_sized([ui.available_width(), CONTROL_H], egui::Button::new(RichText::new("Remove").size(12.0)))
-                            .on_hover_text("Take the picture away")
-                            .clicked();
-                    } else {
-                        note(ui, "No picture · PNG, JPEG or BMP · saved with the project");
                     }
-                    if remove {
-                        ws.reference = None;
+                    if ws.references.is_empty() {
+                        note(ui, "No pictures · PNG, JPEG or BMP · saved with the project");
+                    } else {
+                        note(ui, "Each plane shows from the side it faces: Front, Side, Back and Top sit behind the model that way; Free sits behind it as you see it now, and stays there");
+                    }
+                    if let Some(k) = remove {
+                        ws.references.remove(k);
                     }
                 });
                 self.sec(ui, h, id, "render", "Render", None, false, true, &mut |ws, ui| {

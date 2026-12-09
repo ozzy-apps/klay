@@ -41,7 +41,7 @@ pub enum Ask {
     OpenSpotlight,
     /// Material › Load MatCap: a picture of a lit sphere.
     OpenMatCap,
-    /// Document › Reference › Load Image.
+    /// Document › Reference › Load Images (several at once) or Front / Side / Back (one).
     OpenReference,
     LightboxFolder,
     /// Document › Render › Render.
@@ -124,7 +124,7 @@ impl Ask {
     }
 
     fn many(self) -> bool {
-        matches!(self, Ask::LoadSubtools | Ask::ImportMesh)
+        matches!(self, Ask::LoadSubtools | Ask::ImportMesh | Ask::OpenReference)
     }
 }
 

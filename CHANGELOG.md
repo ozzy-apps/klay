@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Repair Mesh** (Mesh › Geometry, and in 3D Print › Check when the model is not watertight): makes the active subtool one closed, manifold, outward-facing surface and keeps its polygons. It welds open seams (border points within 1/100,000 of the model's size), drops flat and repeated triangles (a face two solids share goes from both, joining them), splits edges of three or more triangles into pairs round the edge and points where pieces only touch, winds each piece one way, drops stray triangles, caps the holes left (one new polygroup) and turns closed pieces outward. The notice says what it fixed; one undo step; can go on a shelf. Quads are kept where both halves are.
+- **Several reference images** (Document › Reference): Front, Side, Back and Top pictures at once, each on its own plane with its own view, opacity, size, Show and Lock. **Load Images** takes several files in one pick: a name with front, side (left, right, profile), back (rear) or top in it goes to that view, and the others fill Front, Side and Back in turn. The **Front / Side / Back** buttons load one picture into that view, in place of the one there. New **Back** view: the plane sits in front of the model facing backwards. Each plane now shows only from the side it faces, so the back picture never covers the model seen from the front. Projects save every plane (format version 14; older projects open with their one reference). `--reference` can be given several times; `--camera-yaw` turns the start-up view for snapshots.
 
 ## 0.51.0 — 2026-11-15
 
