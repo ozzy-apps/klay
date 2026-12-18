@@ -65,6 +65,12 @@ fn budget_secs() -> u32 {
 
 pub(super) use body::mirror_pairs;
 
+// Whether the layout planned on this thread has outside lines (`zremesh_with_lines`): set by
+// `quads`, read where patches are judged.
+thread_local! {
+    static TRACED_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 type HashSet<T> = crate::fx::FxHashSet<T>;
 
 const NONE: u32 = u32::MAX;
@@ -4632,6 +4638,12 @@ fn cut(w: &Work, z: &[Vec2], is_pole: &[bool], cut_edges: &HashSet<(u32, u32)>, 
                 a.min(b) < a.max(b) * 0.25 && long > a.max(b) * 3.0
             }));
         let thin = 2.0 * area / perimeter.max(1e-12) < quad * 1.2 && perimeter > quad * 6.0;
+        // With outside lines (a chamfer between two of them), a strip mostly bounded by hard
+        // edges is meant to be thin: one or two quads across it.
+        let hard_len = perimeter - by_line.values().sum::<f32>();
+        // Opt-in (`ZR_THINOK`) for now: on the test prop it left the front face's fill broken.
+        let traced_on = TRACED_ON.with(|t| t.get()) && std::env::var_os("ZR_THINOK").is_some();
+        let thin = thin && !(traced_on && hard_len > perimeter * 0.6);
         // A big patch with many corners is cut in two (deleting its lines only grows it).
         if real > 8 && area > quad * quad * 40.0 && std::env::var_os("ZR_NOBIGSPLIT").is_none() && (stale.is_empty() || !stale.contains(&inside())) {
             if std::env::var_os("KLAY_ZR_DEBUG").is_some() { let c = inside(); eprintln!("    fault ({} faces): {} corners over {:.0} quads², split at {c} {:.3} pole {} near pole {}", faces.len(), real, area / (quad * quad), w.p[c as usize], is_pole[c as usize], w.neighbours(c).iter().any(|&u| is_pole[u as usize])); }
@@ -6022,6 +6034,7 @@ pub(super) fn quads(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams
     crate::jobs::check()?;
     let lines = Guides::new(&features.lines[..features.traced], quad);
     let traced = traced_edges(&wm, &features.lines[features.traced..], quad / DENSITY);
+    TRACED_ON.with(|t| t.set(!traced.is_empty()));
     let grouped = s.keep_groups && wm.group_count() > 1;
     let on_line = |p: Vec3| lines.nearest(p, quad * 0.02).is_some();
     let is_hard = |a: Vec3, b: Vec3, ga: u16, gb: u16| -> bool {
@@ -6491,8 +6504,45 @@ pub(super) fn quads(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams
     // Whether the edge u–v is hard.
     let hard_set: HashSet<(u32, u32)> = (0..w.t.len() as u32 * 3).filter(|&h| w.hard[h as usize]).map(|h| (w.from(h).min(w.to(h)), w.from(h).max(w.to(h)))).collect();
     let hard_nb = |a: u32, b: u32| hard_set.contains(&(a.min(b), a.max(b)));
+    // With outside lines (traced), a rounded corner bends over several vertices and each
+    // would count as a corner: of the turning vertices within a quad of each other only the
+    // sharpest stays, and none beside a junction of three or more hard edges.
+    let turn_of = |v: u32| -> f32 {
+        let firsts: Vec<u32> = w.neighbours(v).iter().copied().filter(|&u| hard_nb(v, u)).collect();
+        let ends: Vec<Vec3> = firsts.iter().map(|&u0| {
+            let (mut prev, mut cur, mut len) = (v, u0, w.p[v as usize].distance(w.p[u0 as usize]));
+            while len < quad && hard_deg[cur as usize] == 2 {
+                let Some(&nx) = w.neighbours(cur).iter().find(|&&x| x != prev && hard_nb(cur, x)) else { break };
+                len += w.p[cur as usize].distance(w.p[nx as usize]);
+                prev = cur;
+                cur = nx;
+            }
+            (w.p[cur as usize] - w.p[v as usize]).normalize_or_zero()
+        }).collect();
+        if ends.len() == 2 { ends[0].dot(ends[1]) } else { -1.0 }
+    };
+    let suppressed: HashSet<u32> = if traced.is_empty() {
+        HashSet::default()
+    } else {
+        let cands: Vec<(u32, f32)> = (0..nv as u32)
+            .filter(|&v| hard_deg[v as usize] > 0)
+            .filter_map(|v| if hard_deg[v as usize] != 2 { Some((v, 2.0)) } else { let d = turn_of(v); (d > -0.82).then_some((v, d)) })
+            .collect();
+        let reach = quad * 0.9;
+        cands
+            .iter()
+            .filter(|&&(v, d)| {
+                hard_deg[v as usize] == 2
+                    && cands.iter().any(|&(u, e)| u != v && w.p[u as usize].distance(w.p[v as usize]) < reach && (e > d || (e == d && u < v)))
+            })
+            .map(|&(v, _)| v)
+            .collect()
+    };
     // Hard corners: where hard edges meet at an angle, or three or more meet.
     for v in 0..nv as u32 {
+        if suppressed.contains(&v) {
+            continue;
+        }
         if hard_deg[v as usize] == 0 {
             continue;
         }
@@ -6526,6 +6576,14 @@ pub(super) fn quads(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams
         }
         if debug {
             *corner_kinds.entry(hard_deg[v as usize]).or_insert(0usize) += 1;
+            if let Some(path) = std::env::var_os("KLAY_ZR_CORNERS") {
+                use std::io::Write;
+                let q = w.p[v as usize];
+                let r = quad * 0.15;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    writeln!(f, "v {} {} {}\nv {} {} {}\nl -2 -1\nv {} {} {}\nv {} {} {}\nl -2 -1", q.x - r, q.y, q.z, q.x + r, q.y, q.z, q.x, q.y - r, q.z, q.x, q.y + r, q.z).ok();
+                }
+            }
         }
         marks[v as usize] = NODE;
         nodes.insert(v);
@@ -8952,7 +9010,10 @@ fn traced_edges(wm: &SculptMesh, lines: &[Vec<Vec3>], step: f32) -> std::collect
         }
         best.map(|b| b.1)
     };
-    let path = |a: u32, b: u32| -> Vec<u32> {
+    // Vertices of lines traced so far: a later line may end on one (where lines meet) but
+    // not pass through, so lines cross or meet at one vertex, not along a stretch.
+    let mut used: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let path = |a: u32, b: u32, used: &std::collections::HashSet<u32>| -> Vec<u32> {
         let mut dist: HashMap<u32, (f32, u32)> = HashMap::new();
         let mut heap = BinaryHeap::new();
         dist.insert(a, (0.0, a));
@@ -8964,6 +9025,9 @@ fn traced_edges(wm: &SculptMesh, lines: &[Vec<Vec3>], step: f32) -> std::collect
             }
             let dx = dist[&x].0;
             for &y in &ring[x as usize] {
+                if y != b && used.contains(&y) {
+                    continue;
+                }
                 let nd = dx + p[x as usize].distance(p[y as usize]);
                 if dist.get(&y).is_none_or(|e| nd < e.0) {
                     dist.insert(y, (nd, x));
@@ -9005,7 +9069,7 @@ fn traced_edges(wm: &SculptMesh, lines: &[Vec<Vec3>], step: f32) -> std::collect
             match chain.last() {
                 None => chain.push(id),
                 Some(&last) => {
-                    let pth = path(last, id);
+                    let pth = path(last, id, &used);
                     chain.extend(pth.into_iter().skip(1));
                 }
             }
@@ -9023,6 +9087,7 @@ fn traced_edges(wm: &SculptMesh, lines: &[Vec<Vec3>], step: f32) -> std::collect
         for w in clean.windows(2) {
             out.insert((pkey(p[w[0] as usize]), pkey(p[w[1] as usize])));
         }
+        used.extend(clean.iter().copied());
     }
     out
 }
