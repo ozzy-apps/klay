@@ -96,6 +96,10 @@ struct Features {
     /// it turns a corner (over 35° measured a quad either way).
     loops: Vec<Vec<Vec3>>,
     loop_corners: Vec<Vec<usize>>,
+    /// `lines[traced..]` came from outside (`zremesh_with_lines`), not from the mesh's own
+    /// edges: the planned layout traces each as one path of the working mesh's edges
+    /// instead of taking every edge that lies along it.
+    traced: usize,
 }
 
 impl Features {
@@ -106,6 +110,7 @@ impl Features {
             corners: self.corners.iter().map(f).collect(),
             loops: self.loops.iter().map(|l| l.iter().map(f).collect()).collect(),
             loop_corners: self.loop_corners.clone(),
+            traced: self.traced,
         }
     }
 
@@ -981,6 +986,14 @@ fn project(mesh: &SculptMesh, p: Vec3, n: Vec3, reach: f32) -> Option<(Vec3, u32
 /// ZRemesh `mesh` into about `s.target_k` thousand quads, with edge loops steered along
 /// `guides` (curves on the surface, ZBrush: ZRemesherGuide) by `s.curves_strength`.
 pub fn zremesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>]) -> Result<(SculptMesh, Stats), String> {
+    zremesh_with_lines(mesh, s, guides, &[], &[])
+}
+
+/// [`zremesh`] with more edge lines than it finds itself: `extra_lines` (polylines on the surface,
+/// a closed one ending where it starts) get edge loops exactly along them, as sharp edges
+/// and creases do, and `extra_corners` are the points where they meet. For lines found another
+/// way, such as the centre lines of the rounded bevels of a generated model.
+pub fn zremesh_with_lines(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], extra_lines: &[Vec<Vec3>], extra_corners: &[Vec3]) -> Result<(SculptMesh, Stats), String> {
     // The edge lines: creases, and sharp edges in clean lines.
     let quad = (surface_area(mesh) / (s.target_k * 1000.0).max(50.0)).sqrt();
     let creased = if s.keep_creases { mesh.crease_edges() } else { Vec::new() };
@@ -1013,10 +1026,18 @@ pub fn zremesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>]) -> Result<
     edges.extend_from_slice(&creased);
     edges.sort_unstable();
     edges.dedup();
-    let (lines, corners) = crate::crease::lines(mesh, &edges, 0.0);
-    let loops: Vec<Vec<Vec3>> = closed.iter().map(|c| c.iter().map(|&v| mesh.positions[v as usize]).collect()).collect();
+    let (mut lines, mut corners) = crate::crease::lines(mesh, &edges, 0.0);
+    let traced = lines.len();
+    let mut loops: Vec<Vec<Vec3>> = closed.iter().map(|c| c.iter().map(|&v| mesh.positions[v as usize]).collect()).collect();
+    for l in extra_lines {
+        if l.len() > 3 && l[0].distance(*l.last().unwrap()) < 1e-6 {
+            loops.push(l[..l.len() - 1].to_vec());
+        }
+        lines.push(l.clone());
+    }
+    corners.extend_from_slice(extra_corners);
     let loop_corners: Vec<Vec<usize>> = loops.iter().map(|l| loop_corners(l, quad)).collect();
-    let features = Features { lines, corners, loops, loop_corners };
+    let features = Features { lines, corners, loops, loop_corners, traced };
     // KLAY_ZR_FEATLINES=file.obj: the feature lines as OBJ polylines (`v` records, one `l`
     // per line) for deep-test/2026-11-05-layout/edgecover.py.
     if let Some(path) = std::env::var_os("KLAY_ZR_FEATLINES") {

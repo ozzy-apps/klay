@@ -6020,11 +6020,28 @@ pub(super) fn quads(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams
     // Without an inner skin the same count of quads covers less: smaller quads.
     let quad = quad * kept.sqrt();
     crate::jobs::check()?;
-    let lines = Guides::new(&features.lines, quad);
+    let lines = Guides::new(&features.lines[..features.traced], quad);
+    let traced = traced_edges(&wm, &features.lines[features.traced..], quad / DENSITY);
     let grouped = s.keep_groups && wm.group_count() > 1;
     let on_line = |p: Vec3| lines.nearest(p, quad * 0.02).is_some();
-    let is_hard = |a: Vec3, b: Vec3, ga: u16, gb: u16| -> bool { (grouped && ga != gb) || (!lines.is_empty() && on_line(a) && on_line(b) && on_line((a + b) * 0.5)) };
+    let is_hard = |a: Vec3, b: Vec3, ga: u16, gb: u16| -> bool {
+        (grouped && ga != gb) || (!traced.is_empty() && (traced.contains(&(pkey(a), pkey(b))) || traced.contains(&(pkey(b), pkey(a))))) || (!lines.is_empty() && on_line(a) && on_line(b) && on_line((a + b) * 0.5))
+    };
     let mut w = Work::new(&wm, &is_hard, None)?;
+    // KLAY_ZR_HARD=file.obj: the working mesh's hard edges as OBJ segments.
+    if let Some(path) = std::env::var_os("KLAY_ZR_HARD") {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let mut n = 0usize;
+        for h in 0..w.hard.len() as u32 {
+            if w.hard[h as usize] && w.from(h) < w.to(h) {
+                let (a, b) = (w.p[w.from(h) as usize], w.p[w.to(h) as usize]);
+                writeln!(out, "v {} {} {}\nv {} {} {}\nl {} {}", a.x, a.y, a.z, b.x, b.y, b.z, n + 1, n + 2).unwrap();
+                n += 2;
+            }
+        }
+        std::fs::write(path, out).ok();
+    }
     // Limb tubes (ZR_NOTUBES: off): cut out here, swept as grids at the end, so arms and
     // legs are plain cylinder grids (rings round, lines along, no poles).
     let mut tube_info: Option<(Work, Vec<f32>, Vec<Tube>)> = None;
@@ -8873,4 +8890,139 @@ mod ring_tests {
             check(&sides);
         }
     }
+}
+
+
+fn pkey(p: Vec3) -> [u32; 3] {
+    [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+}
+
+/// Each line as one path along `wm`'s edges: sampled every `step`, the samples snapped to
+/// their nearest vertices, consecutive ones joined by the shortest path (A*), loops where
+/// the path doubles back cut out. The edges as pairs of point keys.
+fn traced_edges(wm: &SculptMesh, lines: &[Vec<Vec3>], step: f32) -> std::collections::HashSet<([u32; 3], [u32; 3])> {
+    use std::cmp::Reverse;
+    use std::collections::{BinaryHeap, HashMap};
+    let mut out = std::collections::HashSet::new();
+    if lines.is_empty() {
+        return out;
+    }
+    let p = &wm.positions;
+    let n = p.len();
+    let mut ring: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for t in wm.indices.chunks_exact(3) {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            if !ring[a as usize].contains(&b) {
+                ring[a as usize].push(b);
+                ring[b as usize].push(a);
+            }
+        }
+    }
+    let cell = step.max(1e-6) * 2.0;
+    let key = |q: Vec3| ((q.x / cell).floor() as i32, (q.y / cell).floor() as i32, (q.z / cell).floor() as i32);
+    let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
+    for (i, q) in p.iter().enumerate() {
+        if !ring[i].is_empty() {
+            grid.entry(key(*q)).or_default().push(i as u32);
+        }
+    }
+    let nearest = |q: Vec3| -> Option<u32> {
+        let k = key(q);
+        let mut best: Option<(f32, u32)> = None;
+        for r in 0i32..8 {
+            for dx in -r..=r {
+                for dy in -r..=r {
+                    for dz in -r..=r {
+                        if dx.abs().max(dy.abs()).max(dz.abs()) != r {
+                            continue;
+                        }
+                        for &i in grid.get(&(k.0 + dx, k.1 + dy, k.2 + dz)).into_iter().flatten() {
+                            let d = p[i as usize].distance(q);
+                            if best.is_none_or(|b| d < b.0) {
+                                best = Some((d, i));
+                            }
+                        }
+                    }
+                }
+            }
+            if best.is_some_and(|b| b.0 <= cell * r as f32) {
+                break;
+            }
+        }
+        best.map(|b| b.1)
+    };
+    let path = |a: u32, b: u32| -> Vec<u32> {
+        let mut dist: HashMap<u32, (f32, u32)> = HashMap::new();
+        let mut heap = BinaryHeap::new();
+        dist.insert(a, (0.0, a));
+        heap.push(Reverse((0u64, a)));
+        let goal = p[b as usize];
+        while let Some(Reverse((_, x))) = heap.pop() {
+            if x == b || dist.len() > 50_000 {
+                break;
+            }
+            let dx = dist[&x].0;
+            for &y in &ring[x as usize] {
+                let nd = dx + p[x as usize].distance(p[y as usize]);
+                if dist.get(&y).is_none_or(|e| nd < e.0) {
+                    dist.insert(y, (nd, x));
+                    heap.push(Reverse((((nd + p[y as usize].distance(goal)) * 1e7) as u64, y)));
+                }
+            }
+        }
+        if !dist.contains_key(&b) {
+            return Vec::new();
+        }
+        let mut v = vec![b];
+        let mut c = b;
+        while c != a {
+            c = dist[&c].1;
+            v.push(c);
+        }
+        v.reverse();
+        v
+    };
+    for l in lines {
+        let mut samples = vec![l[0]];
+        let mut acc = 0.0f32;
+        for w in l.windows(2) {
+            let seg = w[0].distance(w[1]);
+            let mut t = step - acc;
+            while t < seg {
+                samples.push(w[0].lerp(w[1], t / seg));
+                t += step;
+            }
+            acc = (acc + seg) % step;
+        }
+        samples.push(*l.last().unwrap());
+        let ids: Vec<u32> = samples.iter().filter_map(|&q| nearest(q)).collect();
+        let mut chain: Vec<u32> = Vec::new();
+        for &id in &ids {
+            if chain.last() == Some(&id) {
+                continue;
+            }
+            match chain.last() {
+                None => chain.push(id),
+                Some(&last) => {
+                    let pth = path(last, id);
+                    chain.extend(pth.into_iter().skip(1));
+                }
+            }
+        }
+        let mut clean: Vec<u32> = Vec::new();
+        for x in chain {
+            if let Some(k) = clean.iter().position(|&y| y == x) {
+                if !(k == 0 && clean.len() > 3) {
+                    clean.truncate(k + 1);
+                    continue;
+                }
+            }
+            clean.push(x);
+        }
+        for w in clean.windows(2) {
+            out.insert((pkey(p[w[0] as usize]), pkey(p[w[1] as usize])));
+        }
+    }
+    out
 }
