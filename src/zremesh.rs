@@ -1239,6 +1239,20 @@ fn symmetric(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], features: &F
     Ok((full, stats))
 }
 
+/// Whether every edge of `mesh` is in two triangles, or in one with both ends on `plane`
+/// (the cut [`symmetric`] made): the half of a closed surface.
+fn closed_but_cut(mesh: &SculptMesh, plane: MirrorPlane) -> bool {
+    let mut count: HashMap<(u32, u32), u32> = HashMap::default();
+    for t in mesh.indices.chunks_exact(3) {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            *count.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    let on = |v: u32| plane.distance(mesh.positions[v as usize]) == 0.0;
+    count.iter().all(|(&(a, b), &c)| c == 2 || (c == 1 && on(a) && on(b)))
+}
+
 /// About the edge length of `m`'s quads.
 fn stats_quad(m: &SculptMesh) -> f32 {
     let t = &m.indices;
@@ -1739,9 +1753,12 @@ fn remesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams: &[Vec<Ve
     if faces.is_empty() {
         return Err("no quads came out · raise the target count".into());
     }
-    // Holes in a closed surface are closed: the border run backwards is a face.
+    // Holes in a closed surface are closed: the border run backwards is a face. A half
+    // cut off for symmetry counts as closed but for its cut, whose border stays open.
     let closed = crate::wedge::closed(mesh);
-    if closed {
+    let cut_closed = !closed && cut.is_some_and(|pl| closed_but_cut(mesh, pl));
+    let on_cut = |lp: &[u32]| cut.is_some_and(|pl| lp.iter().filter(|&&v| pl.distance(vp[v as usize]).abs() < quad).count() * 2 > lp.len());
+    if closed || cut_closed {
         let mut next: HashMap<u32, Vec<u32>> = HashMap::default();
         for (&(a, b), _) in &used {
             if !used.contains_key(&(b, a)) {
@@ -1759,7 +1776,7 @@ fn remesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams: &[Vec<Ve
                     let Some(n) = next.get_mut(&at).and_then(|v| v.pop()) else { break };
                     at = n;
                 }
-                if at == s0 && lp.len() >= 3 {
+                if at == s0 && lp.len() >= 3 && !(cut_closed && on_cut(&lp)) {
                     stats.holes += 1;
                     faces.push(lp);
                 }
@@ -1798,7 +1815,7 @@ fn remesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams: &[Vec<Ve
             }
             let (wf, wg) = (wound(&faces[f]), wound(&faces[g]));
             if (wf < 0.0) != (wg < 0.0) {
-                if closed {
+                if closed || cut_closed {
                     dissolve.push((f, g, w[0].0 .0));
                 } else {
                     gone[if wf < 0.0 { f } else { g }] = true;
