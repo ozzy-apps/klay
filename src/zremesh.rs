@@ -1790,7 +1790,7 @@ fn remesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams: &[Vec<Ve
     // two neighbours) are a valid corner, kept; the triangulation below keeps their quads
     // off one diagonal. On a closed surface the face cannot go (that opens a hole: a dino
     // came out with 40 open edges, a hooded figure 72): the vertex goes instead, from both
-    // faces, which then meet along one edge; a face left with under three corners goes.
+    // faces, which then meet along one edge (unless either would be left with under three corners).
     {
         let mut corners: Vec<((u32, u32, u32), usize)> = Vec::new();
         for (fi, f) in faces.iter().enumerate() {
@@ -1823,11 +1823,13 @@ fn remesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams: &[Vec<Ve
             }
         }
         for (f, g, v) in dissolve {
+            // A face that would be left with under three corners stays as it is (dropping
+            // it opens a hole: a hooded figure came out with a three-sided one).
+            if faces[f].len() < 4 || faces[g].len() < 4 || !faces[f].contains(&v) || !faces[g].contains(&v) {
+                continue;
+            }
             for fi in [f, g] {
                 faces[fi].retain(|&x| x != v);
-                if faces[fi].len() < 3 {
-                    gone[fi] = true;
-                }
             }
         }
         faces = faces.into_iter().enumerate().filter(|(i, _)| !gone[*i]).map(|(_, f)| f).collect();
@@ -2408,6 +2410,41 @@ fn wrap(mesh: &SculptMesh, quad: f32) -> Option<SculptMesh> {
         }
         map[v as usize]
     }).collect();
+    // Polypaint density carries over: each point takes the paint of the nearest source point.
+    if mesh.colors.len() == mesh.vertex_count() && !mesh.colors.is_empty() {
+        let cell = quad.max(1e-6);
+        let key = |q: Vec3| ((q.x / cell).floor() as i32, (q.y / cell).floor() as i32, (q.z / cell).floor() as i32);
+        let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::default();
+        for (v, &q) in mesh.positions.iter().enumerate() {
+            grid.entry(key(q)).or_default().push(v as u32);
+        }
+        let colors: Vec<[u8; 4]> = kept_p
+            .iter()
+            .map(|&q| {
+                let (x, y, z) = key(q);
+                let mut best = (f32::INFINITY, [0u8; 4]);
+                for r in 1..=4 {
+                    for dx in -r..=r {
+                        for dy in -r..=r {
+                            for dz in -r..=r {
+                                for &v in grid.get(&(x + dx, y + dy, z + dz)).map_or(&[][..], |c| &c[..]) {
+                                    let d = mesh.positions[v as usize].distance_squared(q);
+                                    if d < best.0 {
+                                        best = (d, mesh.colors[v as usize]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if best.0.is_finite() {
+                        break;
+                    }
+                }
+                best.1
+            })
+            .collect();
+        return Some(SculptMesh::from_raw_painted(kept_p, idx, Vec::new(), colors));
+    }
     Some(SculptMesh::from_raw(kept_p, idx))
 }
 
