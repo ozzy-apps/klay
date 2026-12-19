@@ -1771,7 +1771,9 @@ fn remesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams: &[Vec<Ve
     // corner is the back of a border vertex (the walk round a short open border closes
     // behind it): it goes. Two faces wound alike sharing a corner's edges (a vertex with
     // two neighbours) are a valid corner, kept; the triangulation below keeps their quads
-    // off one diagonal.
+    // off one diagonal. On a closed surface the face cannot go (that opens a hole: a dino
+    // came out with 40 open edges, a hooded figure 72): the vertex goes instead, from both
+    // faces, which then meet along one edge; a face left with under three corners goes.
     {
         let mut corners: Vec<((u32, u32, u32), usize)> = Vec::new();
         for (fi, f) in faces.iter().enumerate() {
@@ -1788,6 +1790,7 @@ fn remesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams: &[Vec<Ve
             (0..f.len()).map(|k| (vp[f[k] as usize] - c).cross(vp[f[(k + 1) % f.len()] as usize] - c)).sum::<Vec3>().dot(n)
         };
         let mut gone = vec![false; faces.len()];
+        let mut dissolve: Vec<(usize, usize, u32)> = Vec::new();
         for w in corners.windows(2) {
             let (f, g) = (w[0].1, w[1].1);
             if w[0].0 != w[1].0 || f == g || gone[f] || gone[g] {
@@ -1795,13 +1798,23 @@ fn remesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams: &[Vec<Ve
             }
             let (wf, wg) = (wound(&faces[f]), wound(&faces[g]));
             if (wf < 0.0) != (wg < 0.0) {
-                gone[if wf < 0.0 { f } else { g }] = true;
+                if closed {
+                    dissolve.push((f, g, w[0].0 .0));
+                } else {
+                    gone[if wf < 0.0 { f } else { g }] = true;
+                }
             }
         }
-        if gone.contains(&true) {
-            faces = faces.into_iter().enumerate().filter(|(i, _)| !gone[*i]).map(|(_, f)| f).collect();
-            stats.odd_faces = faces.iter().filter(|f| f.len() != 4).count();
+        for (f, g, v) in dissolve {
+            for fi in [f, g] {
+                faces[fi].retain(|&x| x != v);
+                if faces[fi].len() < 3 {
+                    gone[fi] = true;
+                }
+            }
         }
+        faces = faces.into_iter().enumerate().filter(|(i, _)| !gone[*i]).map(|(_, f)| f).collect();
+        stats.odd_faces = faces.iter().filter(|f| f.len() != 4).count();
     }
 
     // Split every face into quads through its middle.
