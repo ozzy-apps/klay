@@ -1230,13 +1230,65 @@ fn symmetric(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], features: &F
             *p = plane.project(*p) + plane.axis.unit() * nudge;
         }
     }
-    let groups: Vec<u16> = (0..out.triangle_count() as u32).map(|t| out.group(t)).collect();
+    let mut groups: Vec<u16> = (0..out.triangle_count() as u32).map(|t| out.group(t)).collect();
     let grouped = out.group_count() > 1;
-    let snapped = SculptMesh::from_raw_full(positions, out.indices.clone(), if grouped { groups } else { Vec::new() }, Vec::new(), out.quads.clone());
+    let (mut indices, mut quads) = (out.indices.clone(), out.quads.clone());
+    collapse_chords(&mut positions, &mut indices, &mut groups, &mut quads, plane);
+    let snapped = SculptMesh::from_raw_full(positions, indices, if grouped { groups } else { Vec::new() }, Vec::new(), quads);
     let full = crate::subtool_ops::mirror_half(&snapped, plane);
     stats.quads = full.triangle_count() / 2;
     stats.ms = start.elapsed().as_secs_f32() * 1000.0;
     Ok((full, stats))
+}
+
+/// An edge inside the half with both ends on the plane (a chord across the cut, as at the
+/// lips of an open head) would be in four triangles once mirrored: each is collapsed to its
+/// middle, its two triangles dropped, their quad partners left as lone triangles. Skipped
+/// where the ends share another neighbour than the two across it (a collapse would pinch).
+fn collapse_chords(positions: &mut [Vec3], indices: &mut Vec<u32>, groups: &mut Vec<u16>, quads: &mut Vec<u8>, plane: MirrorPlane) {
+    let lone = crate::mesh::LONE;
+    for _ in 0..64 {
+        let mut tris: HashMap<(u32, u32), Vec<usize>> = HashMap::default();
+        for (t, c) in indices.chunks_exact(3).enumerate() {
+            for k in 0..3 {
+                let (a, b) = (c[k], c[(k + 1) % 3]);
+                tris.entry((a.min(b), a.max(b))).or_default().push(t);
+            }
+        }
+        let on = |v: u32| plane.distance(positions[v as usize]) == 0.0;
+        let tri = |t: usize| [indices[3 * t], indices[3 * t + 1], indices[3 * t + 2]];
+        let ring = |v: u32| -> crate::fx::FxHashSet<u32> { tris.iter().filter(|(e, _)| e.0 == v || e.1 == v).map(|(e, _)| if e.0 == v { e.1 } else { e.0 }).collect() };
+        let chord = tris.iter().filter(|&(&(a, b), ts)| ts.len() == 2 && on(a) && on(b)).map(|(&e, ts)| (e, [ts[0], ts[1]])).find(|&((a, b), ts)| {
+            let across: Vec<u32> = ts.iter().flat_map(|&t| tri(t)).filter(|&v| v != a && v != b).collect();
+            ring(a).intersection(&ring(b)).all(|v| across.contains(v))
+        });
+        let Some(((a, b), [t1, t2])) = chord else { return };
+        // Quad partners of the two triangles go lone.
+        if !quads.is_empty() {
+            for t in [t1, t2] {
+                let d = quads[t];
+                if d < lone {
+                    let c = tri(t);
+                    let (x, y) = (c[d as usize], c[(d as usize + 1) % 3]);
+                    for &o in &tris[&(x.min(y), x.max(y))] {
+                        if o != t {
+                            quads[o] = lone;
+                        }
+                    }
+                }
+            }
+        }
+        positions[a as usize] = (positions[a as usize] + positions[b as usize]) * 0.5;
+        positions[b as usize] = positions[a as usize];
+        let keep: Vec<usize> = (0..indices.len() / 3).filter(|&t| t != t1 && t != t2).collect();
+        *indices = keep.iter().flat_map(|&t| tri(t)).map(|v| if v == b { a } else { v }).collect();
+        if groups.len() * 3 == indices.len() + 6 {
+            *groups = keep.iter().map(|&t| groups[t]).collect();
+        }
+        if !quads.is_empty() {
+            *quads = keep.iter().map(|&t| quads[t]).collect();
+        }
+    }
 }
 
 /// Whether every edge of `mesh` is in two triangles, or in one with both ends on `plane`
