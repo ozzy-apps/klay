@@ -6132,6 +6132,9 @@ pub(super) fn quads(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams
                 }
             }
         }
+        if BODY_ONLY.with(|b| b.get()) {
+            return Err("no body with arms and legs".into());
+        }
         // With the Symmetry setting the whole model is only built as a body; anything else
         // is planned on its half (the caller's fallback).
         if s.mirror.is_some() {
@@ -6228,6 +6231,9 @@ pub(super) fn quads(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams
             }
             tube_info = Some((std::mem::replace(&mut w, w_cut), d, tubes));
         }
+    }
+    if BODY_ONLY.with(|b| b.get()) {
+        return Err("no body with arms and legs".into());
     }
     bridge_gaps(&mut w, quad);
     // Feature loops: experimental (needs a band fill for the rings between loops), off unless

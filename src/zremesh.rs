@@ -1094,7 +1094,7 @@ pub fn zremesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>]) -> Result<
     let poor = |st: &Stats| st.quads > 0 && (st.folded * 500 > st.quads || st.bad * 100 > st.quads * 6);
     // (Only a closed model, and not with Freeze Border: wrapping closes openings, so a border
     // would be lost.)
-    if poor(&stats) && !s.freeze_border && crate::wedge::closed(mesh) && std::env::var_os("ZR_NOWRAP").is_none() {
+    if poor(&stats) && !s.freeze_border && crate::wedge::closed(mesh) && std::env::var_os("ZR_NOWRAP").is_none() && !NO_WRAP.with(|w| w.get()) {
         crate::jobs::check()?;
         if let Some(wrapped) = wrap(mesh, quad) {
             if let Ok((o2, mut st2)) = run(&wrapped) {
@@ -1141,6 +1141,46 @@ pub fn zremesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>]) -> Result<
         return Err(format!("the result {why} · change Target Polygons Count"));
     }
     Ok((out, stats))
+}
+
+thread_local! {
+    /// Set by [`body`]: only the body builder runs, no other plan and no plain remesh.
+    static BODY_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set by [`without_wrap`].
+    static NO_WRAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `run` with poor results left as they are, not tried again on a wrapped copy (which takes
+/// several times longer): for a second or third go when there is a result already.
+pub fn without_wrap<R>(run: impl FnOnce() -> R) -> R {
+    struct Off(bool);
+    impl Drop for Off {
+        fn drop(&mut self) {
+            NO_WRAP.with(|w| w.set(self.0));
+        }
+    }
+    let _off = Off(NO_WRAP.with(|w| w.replace(true)));
+    run()
+}
+
+/// The body builder of Plan Layout alone: a model with arms and legs, its edge loops in rings
+/// from the top of the head to the fingers and toes, symmetric across `s.mirror` (or X, when
+/// the model is). An error, without a try at anything else, when the model is no such body.
+pub fn body(mesh: &SculptMesh, s: &Settings) -> Result<(SculptMesh, Stats), String> {
+    struct Only;
+    impl Drop for Only {
+        fn drop(&mut self) {
+            BODY_ONLY.with(|b| b.set(false));
+        }
+    }
+    let s = Settings { layout: true, freeze_border: false, keep_creases: false, detect_edges: false, use_polypaint: false, ..*s };
+    BODY_ONLY.with(|b| b.set(true));
+    let _only = Only;
+    let (out, stats) = remesh(mesh, &s, &[], &[], &Features::default(), None)?;
+    match out.subdivision_blocker() {
+        Some(why) => Err(format!("the body {why}")),
+        None => Ok((out, stats)),
+    }
 }
 
 /// The mesh's area, summed in order (a parallel sum rounds differently from run to run, and
@@ -1358,7 +1398,7 @@ fn remesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams: &[Vec<Ve
             let t = Instant::now();
             let r = layout::quads(mesh, s, guides, seams, features, cut, quad, pull, reflex_area);
             if let Err(why) = &r {
-                if why.starts_with("the model is too detailed") {
+                if why.starts_with("the model is too detailed") || BODY_ONLY.with(|b| b.get()) {
                     hopeless.set(Some(why.clone()));
                 }
             }
@@ -1396,7 +1436,7 @@ fn remesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams: &[Vec<Ve
                 return finish(mesh, s, out_p, quads, &Finish { passes: std::env::var("ZR_RELAX").ok().and_then(|v| v.parse().ok()).unwrap_or(30), closed, cut, mirrored, biggest: quad * 2.0, guides: &g, strength, quad, features, start }, stats);
             }
             // With Symmetry the caller plans the half instead of the plain remesher here.
-            Err(why) if s.mirror.is_some() => return Err(why),
+            Err(why) if s.mirror.is_some() || BODY_ONLY.with(|b| b.get()) => return Err(why),
             Err(why) => stats.fallback = Some(why),
         }
     }

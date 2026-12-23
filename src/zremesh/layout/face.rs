@@ -406,8 +406,9 @@ pub(super) fn marks(c: &Ctx, out_p: &[Vec3], quads: &[[u32; 4]], upper: &HashSet
     let half_w = (0..np).filter(|&v| upper.contains(&(v as u32)) && (out_p[v].y - eye_dip.y).abs() < cell * 0.75 && pl.distance(out_p[v]) > 0.0 && nrm[v][fwd] > 0.25).map(|v| pl.distance(out_p[v])).fold(0.0f32, f32::max);
     let eye_at = if half_w > cell * 3.0 && std::env::var_os("ZR_EYEDIP").is_none() {
         let target = pl.distance(eye_dip).max(half_w * envf("ZR_EYEX", 0.45));
-        // The grid point on that row nearest that far out (its position on the surface).
-        (0..np).filter(|&v| upper.contains(&(v as u32)) && (out_p[v].y - eye_dip.y).abs() < cell * 0.75 && pl.distance(out_p[v]) > 0.0).min_by(|&a, &b| (pl.distance(out_p[a]) - target).abs().total_cmp(&(pl.distance(out_p[b]) - target).abs())).map_or(eye_dip, |v| out_p[v])
+        // The grid point on that row nearest that far out (its position on the surface), on
+        // the front: as far out on the back of the head is no eye.
+        (0..np).filter(|&v| upper.contains(&(v as u32)) && nrm[v][fwd] > 0.0 && (out_p[v].y - eye_dip.y).abs() < cell * 0.75 && pl.distance(out_p[v]) > 0.0).min_by(|&a, &b| (pl.distance(out_p[a]) - target).abs().total_cmp(&(pl.distance(out_p[b]) - target).abs())).map_or(eye_dip, |v| out_p[v])
     } else {
         eye_dip
     };

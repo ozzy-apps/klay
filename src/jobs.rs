@@ -43,6 +43,19 @@ pub fn spawn<T: Send + 'static>(cancel: Arc<AtomicBool>, f: impl FnOnce() -> Don
     rx
 }
 
+/// `f` on this thread with `cancel` as its flag, for a host that runs an algorithm on a
+/// thread of its own.
+pub fn within<R>(cancel: Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<Arc<AtomicBool>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            CANCEL.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let _back = Back(CANCEL.with(|c| c.borrow_mut().replace(cancel)));
+    f()
+}
+
 /// `Err("cancelled")` when the job was cancelled, to return from a phase boundary.
 pub fn check() -> Result<(), String> {
     if cancelled() { Err("cancelled".into()) } else { Ok(()) }

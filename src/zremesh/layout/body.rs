@@ -2991,7 +2991,8 @@ fn sweep_body_with(w: &Work, phi: &[f32], quad: f32, src: u32, plane: Option<Mir
         };
         // Eyes (`ZR_NOEYES` off): the sockets, the deepest dips on the front of the head,
         // ringed the same way.
-        if !nested && std::env::var_os("ZR_NOEYES").is_none() {
+        // (Called for a body alone, no guess by hollows: it has ringed the temples.)
+        if !nested && !BODY_ONLY.with(|b| b.get()) && std::env::var_os("ZR_NOEYES").is_none() {
             let eyes = bumps(&head, &mut out_p, &mut quads, pl, quad, debug, &cap, &surface, -1.0, ("ZR_EYE", 0.4, 0.5, 4.0, 0.5, 1.0));
             if debug {
                 eprintln!("  body: {eyes} eye sockets ringed");
