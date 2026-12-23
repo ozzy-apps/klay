@@ -937,6 +937,50 @@ fn find(parent: &mut [u32], mut x: u32) -> u32 {
     x
 }
 
+/// Split every side longer than `most` in the middle, and its triangles with it (points in the
+/// same place on both, so nothing opens). False when there is none.
+fn split_long(positions: &mut Vec<Vec3>, indices: &mut Vec<u32>, groups: &mut Vec<u16>, dens: &mut Vec<f32>, most: f32) -> bool {
+    let mut mids: HashMap<(u32, u32), u32> = HashMap::default();
+    let (mut idx, mut grp) = (Vec::with_capacity(indices.len()), Vec::with_capacity(groups.len()));
+    for (t, tri) in indices.chunks_exact(3).enumerate() {
+        let mid = [0, 1, 2].map(|k| {
+            let (a, b) = (tri[k], tri[(k + 1) % 3]);
+            let (a, b) = (a.min(b), a.max(b));
+            let (p, q) = (positions[a as usize], positions[b as usize]);
+            if p.distance_squared(q) <= most * most {
+                return None;
+            }
+            Some(*mids.entry((a, b)).or_insert_with(|| {
+                positions.push((p + q) * 0.5);
+                if !dens.is_empty() {
+                    dens.push((dens[a as usize] + dens[b as usize]) * 0.5);
+                }
+                positions.len() as u32 - 1
+            }))
+        });
+        let before = idx.len();
+        // Turned so the split sides come first.
+        let first = (0..3).find(|&k| mid[k].is_some() && mid[(k + 2) % 3].is_none()).unwrap_or(0);
+        let [a, b, c] = [0, 1, 2].map(|k| tri[(first + k) % 3]);
+        match [0, 1, 2].map(|k| mid[(first + k) % 3]) {
+            [None, ..] => idx.extend([a, b, c]),
+            [Some(x), None, _] => idx.extend([a, x, c, x, b, c]),
+            [Some(x), Some(y), None] => {
+                // The four-sided rest along its shorter diagonal.
+                let d = |i: u32, j: u32| positions[i as usize].distance_squared(positions[j as usize]);
+                idx.extend([x, b, y]);
+                idx.extend(if d(a, y) < d(x, c) { [a, x, y, a, y, c] } else { [a, x, c, x, y, c] });
+            }
+            [Some(x), Some(y), Some(z)] => idx.extend([a, x, z, x, b, y, z, y, c, x, y, z]),
+        }
+        if let Some(&g) = groups.get(t) {
+            grp.resize(grp.len() + (idx.len() - before) / 3, g);
+        }
+    }
+    (*indices, *groups) = (idx, grp);
+    !mids.is_empty()
+}
+
 /// Midpoint subdivision, each triangle into four.
 fn subdivide(positions: &[Vec3], indices: &[u32], groups: &[u16], dens: &mut Vec<f32>) -> (Vec<Vec3>, Vec<u32>, Vec<u16>) {
     let mut p = positions.to_vec();
@@ -1447,12 +1491,21 @@ fn remesh(mesh: &SculptMesh, s: &Settings, guides: &[Vec<Vec3>], seams: &[Vec<Ve
     let mut dens = if s.use_polypaint { paint_density(mesh, s.color_density) } else { Vec::new() };
     let cell = scale / 4.0;
     for _ in 0..5 {
-        let edge: f32 = idx.chunks_exact(3).step_by((idx.len() / 3 / 4096).max(1)).map(|t| pos[t[0] as usize].distance(pos[t[1] as usize])).sum::<f32>()
+        // (All three sides: long thin quads split into triangles that all start with a short
+        // side looked fine enough, were sampled too thinly and came out with holes.)
+        let round = |t: &[u32]| (0..3).map(|k| pos[t[k] as usize].distance(pos[t[(k + 1) % 3] as usize])).sum::<f32>() / 3.0;
+        let edge: f32 = idx.chunks_exact(3).step_by((idx.len() / 3 / 4096).max(1)).map(round).sum::<f32>()
             / (idx.len() / 3).div_ceil((idx.len() / 3 / 4096).max(1)).max(1) as f32;
         if edge <= cell || idx.len() / 3 > 4_000_000 {
             break;
         }
         (pos, idx, grp) = subdivide(&pos, &idx, &grp, &mut dens);
+    }
+    // Sides that are still long (slivers, a few big triangles among small ones) are split alone.
+    for _ in 0..8 {
+        if idx.len() / 3 > 4_000_000 || !split_long(&mut pos, &mut idx, &mut grp, &mut dens, cell * 2.0) {
+            break;
+        }
     }
     let fine = vertex_graph(&pos, &idx, &grp, &dens);
     let (g0, _) = coarsen(&fine, cell);
@@ -2777,6 +2830,40 @@ mod tests {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// Long thin quads whose triangles all start with a short side: they were taken for fine
+    /// enough by that side alone, sampled too thinly and closed with big fans.
+    #[test]
+    fn long_thin_triangles_leave_no_holes_whichever_corner_comes_first() {
+        let (around, up) = (400u32, 6u32);
+        let mut p = vec![Vec3::NEG_Y, Vec3::Y];
+        for j in 1..up {
+            let (y, r) = (-(std::f32::consts::PI * j as f32 / up as f32).cos(), (std::f32::consts::PI * j as f32 / up as f32).sin());
+            for i in 0..around {
+                let (s, c) = (std::f32::consts::TAU * i as f32 / around as f32).sin_cos();
+                p.push(Vec3::new(c * r, y, s * r));
+            }
+        }
+        let at = |i: u32, j: u32| 2 + (j - 1) * around + i % around;
+        for first in 0..3usize {
+            let mut idx = Vec::new();
+            let mut add = |t: [u32; 3]| idx.extend((0..3).map(|k| t[(first + k) % 3]));
+            for i in 0..around {
+                add([at(i, 1), at(i + 1, 1), 0]);
+                add([at(i + 1, up - 1), at(i, up - 1), 1]);
+                for j in 1..up - 1 {
+                    // Each starts with its side along the ring, the short one.
+                    add([at(i + 1, j), at(i, j), at(i, j + 1)]);
+                    add([at(i, j + 1), at(i + 1, j + 1), at(i + 1, j)]);
+                }
+            }
+            let m = SculptMesh::from_raw(p.clone(), idx);
+            assert!(crate::wedge::closed(&m));
+            let (out, stats) = zremesh(&m, &Settings { target_k: 1.5, layout: false, ..Default::default() }, &[]).unwrap();
+            let most = (0..out.vertex_count() as u32).map(|v| out.neighbors(v).len()).max().unwrap_or(0);
+            assert!(stats.holes == 0 && most <= 12, "first corner {first}: {} holes closed, a point with {most} edges", stats.holes);
+        }
     }
 
     #[test]
